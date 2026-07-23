@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/service"
@@ -46,13 +48,11 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	var requestBody io.Reader
 
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
-		storage, err := common.GetBodyStorage(c)
-		if err != nil {
-			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
-		}
-		requestBody = common.ReaderOnly(storage)
-	} else {
+	if shouldConvertImageRequest(
+		info,
+		model_setting.GetGlobalSettings().PassThroughRequestEnabled,
+		info.ChannelSetting.PassThroughBodyEnabled,
+	) {
 		convertedRequest, err := adaptor.ConvertImageRequest(c, info, *request)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed)
@@ -86,6 +86,12 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			info.UpstreamRequestBodySize = size
 			requestBody = body
 		}
+	} else {
+		storage, err := common.GetBodyStorage(c)
+		if err != nil {
+			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		}
+		requestBody = common.ReaderOnly(storage)
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
@@ -103,7 +109,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 				// replicate channel returns 201 Created when using Prefer: wait, treat it as success.
 				httpResp.StatusCode = http.StatusOK
 			} else {
-				newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+				newAPIError = handleImageUpstreamError(c.Request.Context(), info, httpResp)
 				// reset status code 重置状态码
 				service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 				return newAPIError
@@ -159,4 +165,18 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
 	return nil
+}
+
+func shouldConvertImageRequest(info *relaycommon.RelayInfo, globalPassThrough, channelPassThrough bool) bool {
+	if info != nil && info.ChannelMeta != nil && info.ApiType == constant.APITypeCodex {
+		return true
+	}
+	return !globalPassThrough && !channelPassThrough
+}
+
+func handleImageUpstreamError(ctx context.Context, info *relaycommon.RelayInfo, resp *http.Response) *types.NewAPIError {
+	if info != nil && info.ChannelMeta != nil && info.ApiType == constant.APITypeCodex {
+		return codex.CodexErrorHandler(resp)
+	}
+	return service.RelayErrorHandler(ctx, resp, false)
 }
