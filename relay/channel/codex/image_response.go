@@ -66,6 +66,34 @@ type codexImageCandidate struct {
 	output            dto.ResponsesOutput
 }
 
+type codexImageStreamBudgetReader struct {
+	limited *io.LimitedReader
+	limit   int64
+	read    int64
+}
+
+func newCodexImageStreamBudgetReader(reader io.Reader, limit int64) *codexImageStreamBudgetReader {
+	readLimit := limit
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if readLimit < maxInt64 {
+		readLimit++
+	}
+	return &codexImageStreamBudgetReader{
+		limited: &io.LimitedReader{R: reader, N: readLimit},
+		limit:   limit,
+	}
+}
+
+func (r *codexImageStreamBudgetReader) Read(buffer []byte) (int, error) {
+	read, err := r.limited.Read(buffer)
+	r.read += int64(read)
+	return read, err
+}
+
+func (r *codexImageStreamBudgetReader) exceeded() bool {
+	return r.read > r.limit
+}
+
 type codexImageUpstreamError struct {
 	openAIError types.OpenAIError
 	statusCode  int
@@ -195,12 +223,12 @@ func collectCodexImageSSEWithLimits(
 			totalLimit,
 		)
 	}
-	scanner := bufio.NewScanner(reader)
+	budgetReader := newCodexImageStreamBudgetReader(reader, totalLimit)
+	scanner := bufio.NewScanner(budgetReader)
 	scanner.Buffer(make([]byte, helper.InitialScannerBufferSize), int(eventLimit))
 
 	var (
 		eventData    strings.Builder
-		totalRead    int64
 		sawCompleted bool
 	)
 	flush := func() (bool, error) {
@@ -227,11 +255,10 @@ func collectCodexImageSSEWithLimits(
 	}
 
 	for scanner.Scan() {
-		line := scanner.Text()
-		totalRead += int64(len(line) + 1)
-		if totalRead > totalLimit {
+		if budgetReader.exceeded() {
 			return fmt.Errorf("Codex image SSE response exceeds total limit %d bytes", totalLimit)
 		}
+		line := scanner.Text()
 		if line == "" {
 			terminal, err := flush()
 			if err != nil {
@@ -257,6 +284,9 @@ func collectCodexImageSSEWithLimits(
 			eventData.WriteByte('\n')
 		}
 		eventData.WriteString(data)
+	}
+	if budgetReader.exceeded() {
+		return fmt.Errorf("Codex image SSE response exceeds total limit %d bytes", totalLimit)
 	}
 	if err := scanner.Err(); err != nil {
 		return fmt.Errorf("scan Codex image SSE response: %w", err)

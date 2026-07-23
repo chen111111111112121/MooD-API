@@ -573,6 +573,41 @@ func TestCollectCodexImageSSEBoundsTotalTailConsumption(t *testing.T) {
 	}
 }
 
+func TestCollectCodexImageSSEEnforcesExactByteBudgetWithCRLF(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
+		strings.Repeat("\r\n", 512),
+		"data: [DONE]\r\n\r\n",
+	}, "\r\n")
+	const eventLimit int64 = 512
+
+	t.Run("exact limit succeeds", func(t *testing.T) {
+		var accumulator codexImageAccumulator
+		err := collectCodexImageSSEWithLimits(
+			strings.NewReader(body),
+			eventLimit,
+			int64(len(body)),
+			&accumulator,
+		)
+		if err != nil {
+			t.Fatalf("collectCodexImageSSEWithLimits() error = %v", err)
+		}
+	})
+
+	t.Run("one byte over limit fails", func(t *testing.T) {
+		var accumulator codexImageAccumulator
+		err := collectCodexImageSSEWithLimits(
+			strings.NewReader(body),
+			eventLimit,
+			int64(len(body)-1),
+			&accumulator,
+		)
+		if err == nil || !strings.Contains(err.Error(), "total") {
+			t.Fatalf("error = %v, want exact total byte budget error", err)
+		}
+	})
+}
+
 func TestParseCodexImageResponseRejectsMissingOrMalformedResults(t *testing.T) {
 	tests := []struct {
 		name        string
