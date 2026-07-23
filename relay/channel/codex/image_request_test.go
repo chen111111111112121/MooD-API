@@ -1,9 +1,16 @@
 package codex
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"io"
+	"mime"
 	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -239,7 +246,6 @@ func TestBuildCodexImageGenerationRequestRejectsUnsupportedModes(t *testing.T) {
 		info *relaycommon.RelayInfo
 	}{
 		{name: "nil relay info"},
-		{name: "image edit mode", info: &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := buildCodexImageResponsesRequest(httptestContext(), test.info, dto.ImageRequest{Prompt: "draw a pine tree"})
@@ -248,6 +254,251 @@ func TestBuildCodexImageGenerationRequestRejectsUnsupportedModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildCodexImageEditRequestJSONSingleImage(t *testing.T) {
+	converted, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeImagesEdits,
+	}, dto.ImageRequest{
+		Prompt: "make it dusk",
+		Image:  json.RawMessage(`"https://example.test/source.png"`),
+	})
+	if err != nil {
+		t.Fatalf("buildCodexImageResponsesRequest() error = %v", err)
+	}
+
+	payload, err := common.Marshal(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	jsonPayload := gjson.ParseBytes(payload)
+	if got := jsonPayload.Get("tools.0.action").String(); got != "edit" {
+		t.Fatalf("tools[0].action = %q, want edit", got)
+	}
+	if got := jsonPayload.Get("input.0.content.0.text").String(); got != "make it dusk" {
+		t.Fatalf("input prompt = %q, want make it dusk", got)
+	}
+	if got := jsonPayload.Get("input.0.content.1.image_url").String(); got != "https://example.test/source.png" {
+		t.Fatalf("input image URL = %q, want source URL", got)
+	}
+}
+
+func TestBuildCodexImageEditRequestJSONMultipleImagesAndInputFidelity(t *testing.T) {
+	converted, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeImagesEdits,
+	}, dto.ImageRequest{
+		Prompt:        "make them dusk",
+		Image:         json.RawMessage(`"  https://example.test/first.png  "`),
+		Images:        json.RawMessage(`["", "https://example.test/second.png", {"image_url":" https://example.test/third.png "}]`),
+		InputFidelity: json.RawMessage(`"high"`),
+	})
+	if err != nil {
+		t.Fatalf("buildCodexImageResponsesRequest() error = %v", err)
+	}
+	payload, err := common.Marshal(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	jsonPayload := gjson.ParseBytes(payload)
+	for index, want := range []string{
+		"https://example.test/first.png",
+		"https://example.test/second.png",
+		"https://example.test/third.png",
+	} {
+		if got := jsonPayload.Get("input.0.content." + strconv.Itoa(index+1) + ".image_url").String(); got != want {
+			t.Fatalf("input image %d = %q, want %q", index, got, want)
+		}
+	}
+	if got := jsonPayload.Get("tools.0.input_fidelity").String(); got != "high" {
+		t.Fatalf("input_fidelity = %q, want high", got)
+	}
+}
+
+func TestBuildCodexImageEditRequestJSONMask(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		mask string
+		want string
+	}{
+		{name: "string", mask: `" https://example.test/mask.png "`, want: "https://example.test/mask.png"},
+		{name: "object", mask: `{"image_url":" https://example.test/mask.png "}`, want: "https://example.test/mask.png"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			converted, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesEdits,
+			}, dto.ImageRequest{
+				Prompt: "mask it",
+				Image:  json.RawMessage(`"https://example.test/source.png"`),
+				Mask:   json.RawMessage(test.mask),
+			})
+			if err != nil {
+				t.Fatalf("buildCodexImageResponsesRequest() error = %v", err)
+			}
+			payload, err := common.Marshal(converted)
+			if err != nil {
+				t.Fatalf("marshal converted request: %v", err)
+			}
+			if got := gjson.ParseBytes(payload).Get("tools.0.input_image_mask.image_url").String(); got != test.want {
+				t.Fatalf("mask URL = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+func TestBuildCodexImageEditRequestRejectsInvalidJSONInputs(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		field string
+		raw   json.RawMessage
+	}{
+		{name: "malformed image", field: "image", raw: json.RawMessage(`not-json`)},
+		{name: "unsupported images item", field: "images", raw: json.RawMessage(`[123]`)},
+		{name: "images object missing URL", field: "images", raw: json.RawMessage(`[{}]`)},
+		{name: "mask object missing URL", field: "mask", raw: json.RawMessage(`{}`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := dto.ImageRequest{Prompt: "edit", Image: json.RawMessage(`"https://example.test/source.png"`)}
+			switch test.field {
+			case "image":
+				request.Image = test.raw
+			case "images":
+				request.Images = test.raw
+			case "mask":
+				request.Mask = test.raw
+			}
+			_, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesEdits,
+			}, request)
+			if err == nil || !strings.Contains(err.Error(), test.field) {
+				t.Fatalf("error = %v, want field-specific %q error", err, test.field)
+			}
+		})
+	}
+}
+
+func TestBuildCodexImageEditRequestRejectsMissingImage(t *testing.T) {
+	_, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeImagesEdits,
+	}, dto.ImageRequest{Prompt: "edit"})
+	if err == nil || !strings.Contains(err.Error(), "image is required") {
+		t.Fatalf("error = %v, want image is required", err)
+	}
+}
+
+func TestBuildCodexImageEditRequestMultipartImagesMaskAndOptions(t *testing.T) {
+	c := multipartEditContext(t, map[string]string{
+		"response_format":    "URL",
+		"input_fidelity":     "high",
+		"output_compression": "85",
+		"partial_images":     "2",
+	}, []multipartEditFile{
+		{field: "image", name: "single.png", contentType: "application/octet-stream", data: pngBytes("single")},
+		{field: "image[]", name: "array-first.png", contentType: "image/png", data: pngBytes("array-first")},
+		{field: "image[]", name: "array-second.png", contentType: "image/png", data: pngBytes("array-second")},
+		{field: "image[10]", name: "indexed-ten.png", contentType: "image/png", data: pngBytes("indexed-ten")},
+		{field: "image[2]", name: "indexed-two.png", contentType: "image/png", data: pngBytes("indexed-two")},
+		{field: "mask", name: "mask.png", contentType: "image/png", data: pngBytes("mask")},
+	})
+	converted, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeImagesEdits,
+	}, dto.ImageRequest{Prompt: "combine"})
+	if err != nil {
+		t.Fatalf("buildCodexImageResponsesRequest() error = %v", err)
+	}
+	payload, err := common.Marshal(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	jsonPayload := gjson.ParseBytes(payload)
+	for index, want := range []string{"single", "array-first", "array-second", "indexed-ten", "indexed-two"} {
+		got := imageDataURLPayload(t, jsonPayload.Get("input.0.content."+strconv.Itoa(index+1)+".image_url").String())
+		if string(got[len(minimalPNG):]) != want {
+			t.Fatalf("input image %d payload suffix = %q, want %q", index, got[len(minimalPNG):], want)
+		}
+	}
+	mask := imageDataURLPayload(t, jsonPayload.Get("tools.0.input_image_mask.image_url").String())
+	if string(mask[len(minimalPNG):]) != "mask" {
+		t.Fatalf("mask payload suffix = %q, want mask", mask[len(minimalPNG):])
+	}
+	if got := c.GetString(contextKeyCodexImageResponseFormat); got != "url" {
+		t.Fatalf("stored response format = %q, want url", got)
+	}
+	if got := jsonPayload.Get("tools.0.input_fidelity").String(); got != "high" {
+		t.Fatalf("input_fidelity = %q, want high", got)
+	}
+	for path, want := range map[string]float64{"tools.0.output_compression": 85, "tools.0.partial_images": 2} {
+		if value := jsonPayload.Get(path); value.Type != gjson.Number || value.Float() != want {
+			t.Fatalf("%s = %s (%s), want JSON number %v", path, value.Raw, value.Type, want)
+		}
+	}
+}
+
+func TestBuildCodexImageEditRequestMultipartRejectsNonImage(t *testing.T) {
+	c := multipartEditContext(t, nil, []multipartEditFile{{
+		field: "image", name: "not-image.bin", contentType: "application/octet-stream", data: []byte("not an image"),
+	}})
+	_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+	if err == nil || !strings.Contains(err.Error(), "image") || !strings.Contains(err.Error(), "not-image.bin") {
+		t.Fatalf("error = %v, want image field and filename", err)
+	}
+}
+
+type multipartEditFile struct {
+	field       string
+	name        string
+	contentType string
+	data        []byte
+}
+
+var minimalPNG = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+func pngBytes(suffix string) []byte {
+	return append(append([]byte(nil), minimalPNG...), suffix...)
+}
+
+func multipartEditContext(t *testing.T, fields map[string]string, files []multipartEditFile) *gin.Context {
+	t.Helper()
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for key, value := range fields {
+		if err := writer.WriteField(key, value); err != nil {
+			t.Fatalf("write field %q: %v", key, err)
+		}
+	}
+	for _, file := range files {
+		header := make(textproto.MIMEHeader)
+		header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": file.field, "filename": file.name}))
+		header.Set("Content-Type", file.contentType)
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			t.Fatalf("create file part %q: %v", file.name, err)
+		}
+		if _, err := part.Write(file.data); err != nil {
+			t.Fatalf("write file part %q: %v", file.name, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(body.Bytes()))
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = request
+	return c
+}
+
+func imageDataURLPayload(t *testing.T, value string) []byte {
+	t.Helper()
+	parts := strings.SplitN(value, ",", 2)
+	if len(parts) != 2 || !strings.HasPrefix(parts[0], "data:image/png;base64") {
+		t.Fatalf("data URL = %q, want image/png data URL", value)
+	}
+	data, err := io.ReadAll(base64.NewDecoder(base64.StdEncoding, strings.NewReader(parts[1])))
+	if err != nil {
+		t.Fatalf("decode data URL: %v", err)
+	}
+	return data
 }
 
 func TestApplyImageToolOptionsMultipartPrecedenceAndTypes(t *testing.T) {
