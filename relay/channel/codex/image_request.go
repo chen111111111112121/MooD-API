@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
 	"mime/multipart"
 	"net/http"
 	"sort"
@@ -14,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -21,6 +21,8 @@ import (
 )
 
 const contextKeyCodexImageResponseFormat = "codex_image_response_format"
+
+const maxImageEditFileBytes int64 = 50 << 20
 
 func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (dto.OpenAIResponsesRequest, error) {
 	if info == nil || (info.RelayMode != relayconstant.RelayModeImagesGenerations && info.RelayMode != relayconstant.RelayModeImagesEdits) {
@@ -126,21 +128,44 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 
 func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string, string, *multipart.Form, error) {
 	if c != nil && c.Request != nil && strings.HasPrefix(strings.ToLower(c.Request.Header.Get("Content-Type")), "multipart/form-data") {
-		form, err := common.ParseMultipartFormReusable(c)
-		if err != nil {
-			return nil, "", nil, fmt.Errorf("parse multipart image edit form: %w", err)
+		form := c.Request.MultipartForm
+		if form == nil {
+			var err error
+			form, err = common.ParseMultipartFormReusable(c)
+			if err != nil {
+				return nil, "", nil, fmt.Errorf("parse multipart image edit form: %w", err)
+			}
 		}
-		images, err := multipartFilesToDataURLs(collectMultipartImageFiles(form), "image")
+		files, err := collectMultipartImageFiles(form)
+		if err != nil {
+			_ = form.RemoveAll()
+			return nil, "", nil, err
+		}
+		totalLimit := maxImageEditTotalBytes()
+		images, totalSize, err := multipartFilesToDataURLsWithLimits(files, "image", maxImageEditFileBytes, totalLimit)
 		if err != nil {
 			_ = form.RemoveAll()
 			return nil, "", nil, err
 		}
 		var mask string
 		if files := form.File["mask"]; len(files) > 0 {
-			mask, err = multipartFileToDataURL("mask", files[0])
+			if len(files) > 1 {
+				_ = form.RemoveAll()
+				return nil, "", nil, fmt.Errorf("only one mask file is allowed")
+			}
+			if files[0].Size > totalLimit-totalSize {
+				_ = form.RemoveAll()
+				return nil, "", nil, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
+			}
+			var maskSize int64
+			mask, maskSize, err = multipartFileToDataURLWithLimit("mask", files[0], minImageEditLimit(maxImageEditFileBytes, totalLimit-totalSize))
 			if err != nil {
 				_ = form.RemoveAll()
 				return nil, "", nil, err
+			}
+			if maskSize > totalLimit-totalSize {
+				_ = form.RemoveAll()
+				return nil, "", nil, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
 			}
 		}
 		return images, mask, form, nil
@@ -166,79 +191,125 @@ func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string,
 	return images, mask, nil, nil
 }
 
-func collectMultipartImageFiles(form *multipart.Form) []*multipart.FileHeader {
+func collectMultipartImageFiles(form *multipart.Form) ([]*multipart.FileHeader, error) {
 	if form == nil {
-		return nil
+		return nil, nil
 	}
 	files := append([]*multipart.FileHeader(nil), form.File["image"]...)
 	files = append(files, form.File["image[]"]...)
-	indexedFields := make([]string, 0)
+	type indexedField struct {
+		field string
+		index uint64
+	}
+	indexedFields := make([]indexedField, 0)
+	seenIndexes := make(map[uint64]string)
 	for field := range form.File {
-		if isIndexedImageField(field) {
-			indexedFields = append(indexedFields, field)
+		if index, ok := indexedImageFieldIndex(field); ok {
+			if existing, exists := seenIndexes[index]; exists {
+				return nil, fmt.Errorf("duplicate image index %d in %q and %q", index, existing, field)
+			}
+			seenIndexes[index] = field
+			indexedFields = append(indexedFields, indexedField{field: field, index: index})
 		}
 	}
-	sort.Strings(indexedFields)
-	for _, field := range indexedFields {
-		files = append(files, form.File[field]...)
+	sort.Slice(indexedFields, func(i, j int) bool { return indexedFields[i].index < indexedFields[j].index })
+	for _, indexed := range indexedFields {
+		files = append(files, form.File[indexed.field]...)
 	}
-	return files
+	return files, nil
 }
 
-func isIndexedImageField(field string) bool {
+func indexedImageFieldIndex(field string) (uint64, bool) {
 	if !strings.HasPrefix(field, "image[") || !strings.HasSuffix(field, "]") {
-		return false
+		return 0, false
 	}
 	index := field[len("image[") : len(field)-1]
 	if index == "" {
-		return false
+		return 0, false
 	}
 	for _, char := range index {
 		if char < '0' || char > '9' {
-			return false
+			return 0, false
 		}
 	}
-	return true
+	parsed, err := strconv.ParseUint(index, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return parsed, true
 }
 
-func multipartFilesToDataURLs(files []*multipart.FileHeader, field string) ([]string, error) {
+func multipartFilesToDataURLsWithLimits(files []*multipart.FileHeader, field string, fileLimit, totalLimit int64) ([]string, int64, error) {
 	urls := make([]string, 0, len(files))
+	var totalSize int64
 	for _, file := range files {
-		url, err := multipartFileToDataURL(field, file)
+		remainingLimit := totalLimit - totalSize
+		if file != nil && file.Size > remainingLimit {
+			return nil, 0, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
+		}
+		url, size, err := multipartFileToDataURLWithLimit(field, file, minImageEditLimit(fileLimit, remainingLimit))
 		if err != nil {
-			return nil, err
+			return nil, 0, err
+		}
+		if size > totalLimit-totalSize {
+			return nil, 0, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
 		}
 		urls = append(urls, url)
+		totalSize += size
 	}
-	return urls, nil
+	return urls, totalSize, nil
 }
 
-func multipartFileToDataURL(field string, header *multipart.FileHeader) (string, error) {
+func minImageEditLimit(left, right int64) int64 {
+	if left < right {
+		return left
+	}
+	return right
+}
+
+func multipartFileToDataURLWithLimit(field string, header *multipart.FileHeader, limit int64) (string, int64, error) {
 	if header == nil {
-		return "", fmt.Errorf("%s file is invalid", field)
+		return "", 0, fmt.Errorf("%s file is invalid", field)
 	}
 	file, err := header.Open()
 	if err != nil {
-		return "", fmt.Errorf("open %s file %q: %w", field, header.Filename, err)
+		return "", 0, fmt.Errorf("open %s file %q: %w", field, header.Filename, err)
 	}
-	data, readErr := io.ReadAll(file)
+	url, size, readErr := imageDataURLFromReader(field, header.Filename, file, limit)
 	closeErr := file.Close()
 	if readErr != nil {
-		return "", fmt.Errorf("read %s file %q: %w", field, header.Filename, readErr)
+		return "", 0, readErr
 	}
 	if closeErr != nil {
-		return "", fmt.Errorf("close %s file %q: %w", field, header.Filename, closeErr)
+		return "", 0, fmt.Errorf("close %s file %q: %w", field, header.Filename, closeErr)
 	}
+	return url, size, nil
+}
 
-	contentType, _, _ := mime.ParseMediaType(header.Header.Get("Content-Type"))
-	contentType = strings.ToLower(strings.TrimSpace(contentType))
-	if !strings.HasPrefix(contentType, "image/") {
-		contentType = http.DetectContentType(data)
-		if !strings.HasPrefix(contentType, "image/") {
-			return "", fmt.Errorf("%s file %q is not an image (detected %s)", field, header.Filename, contentType)
-		}
+func imageDataURLFromReader(field, filename string, reader io.Reader, limit int64) (string, int64, error) {
+	if limit < 0 {
+		return "", 0, fmt.Errorf("%s file %q exceeds the maximum 50 MiB size", field, filename)
 	}
-	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return "", 0, fmt.Errorf("read %s file %q: %w", field, filename, err)
+	}
+	if int64(len(data)) > limit {
+		return "", 0, fmt.Errorf("%s file %q exceeds the maximum 50 MiB size", field, filename)
+	}
+	contentType := http.DetectContentType(data)
+	if !strings.HasPrefix(contentType, "image/") {
+		return "", 0, fmt.Errorf("%s file %q is not an image (detected %s)", field, filename, contentType)
+	}
+	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), int64(len(data)), nil
+}
+
+func maxImageEditTotalBytes() int64 {
+	maxMB := constant.MaxRequestBodyMB
+	if maxMB <= 0 {
+		maxMB = 128
+	}
+	return int64(maxMB) << 20
 }
 
 func parseImageReference(raw json.RawMessage, field string) (string, error) {

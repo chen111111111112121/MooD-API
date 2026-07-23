@@ -449,7 +449,7 @@ func TestBuildCodexImageEditRequestMultipartImagesMaskAndOptions(t *testing.T) {
 		t.Fatalf("marshal converted request: %v", err)
 	}
 	jsonPayload := gjson.ParseBytes(payload)
-	for index, want := range []string{"single", "array-first", "array-second", "indexed-ten", "indexed-two"} {
+	for index, want := range []string{"single", "array-first", "array-second", "indexed-two", "indexed-ten"} {
 		got := imageDataURLPayload(t, jsonPayload.Get("input.0.content."+strconv.Itoa(index+1)+".image_url").String())
 		if string(got[len(minimalPNG):]) != want {
 			t.Fatalf("input image %d payload suffix = %q, want %q", index, got[len(minimalPNG):], want)
@@ -469,6 +469,107 @@ func TestBuildCodexImageEditRequestMultipartImagesMaskAndOptions(t *testing.T) {
 		if value := jsonPayload.Get(path); value.Type != gjson.Number || value.Float() != want {
 			t.Fatalf("%s = %s (%s), want JSON number %v", path, value.Raw, value.Type, want)
 		}
+	}
+}
+
+func TestBuildCodexImageEditRequestMultipartSniffsActualMediaType(t *testing.T) {
+	t.Run("rejects text declared as PNG", func(t *testing.T) {
+		c := multipartEditContext(t, nil, []multipartEditFile{{
+			field: "image", name: "pretend.png", contentType: "image/png", data: []byte("not an image"),
+		}})
+		_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+		if err == nil || !strings.Contains(err.Error(), "pretend.png") || !strings.Contains(err.Error(), "not an image") {
+			t.Fatalf("error = %v, want detected non-image error for pretend.png", err)
+		}
+	})
+
+	t.Run("uses detected PNG despite JPEG declaration", func(t *testing.T) {
+		c := multipartEditContext(t, nil, []multipartEditFile{{
+			field: "image", name: "actual.png", contentType: "image/jpeg", data: pngBytes("actual"),
+		}})
+		converted, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+		if err != nil {
+			t.Fatalf("buildCodexImageResponsesRequest() error = %v", err)
+		}
+		payload, err := common.Marshal(converted)
+		if err != nil {
+			t.Fatalf("marshal converted request: %v", err)
+		}
+		if value := gjson.ParseBytes(payload).Get("input.0.content.1.image_url").String(); !strings.HasPrefix(value, "data:image/png;base64,") {
+			t.Fatalf("data URL = %q, want detected image/png MIME", value)
+		}
+	})
+}
+
+func TestCollectMultipartImageFilesRejectsDuplicateNormalizedIndexes(t *testing.T) {
+	c := multipartEditContext(t, nil, []multipartEditFile{
+		{field: "image[02]", name: "leading-zero.png", contentType: "image/png", data: pngBytes("leading-zero")},
+		{field: "image[2]", name: "plain.png", contentType: "image/png", data: pngBytes("plain")},
+	})
+	_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+	if err == nil || !strings.Contains(err.Error(), "duplicate image index") {
+		t.Fatalf("error = %v, want duplicate image index error", err)
+	}
+}
+
+func TestMultipartImageDataURLLimits(t *testing.T) {
+	t.Run("rejects a file over its limit", func(t *testing.T) {
+		_, _, err := imageDataURLFromReader("image", "large.png", bytes.NewReader(pngBytes("too-large")), int64(len(minimalPNG)))
+		if err == nil || !strings.Contains(err.Error(), "large.png") || !strings.Contains(err.Error(), "50 MiB") {
+			t.Fatalf("error = %v, want per-file limit error", err)
+		}
+	})
+
+	t.Run("rejects decoded files over their cumulative limit", func(t *testing.T) {
+		c := multipartEditContext(t, nil, []multipartEditFile{
+			{field: "image", name: "first.png", contentType: "image/png", data: pngBytes("first")},
+			{field: "image[]", name: "second.png", contentType: "image/png", data: pngBytes("second")},
+		})
+		form, err := common.ParseMultipartFormReusable(c)
+		if err != nil {
+			t.Fatalf("ParseMultipartFormReusable() error = %v", err)
+		}
+		defer form.RemoveAll()
+		files, err := collectMultipartImageFiles(form)
+		if err != nil {
+			t.Fatalf("collectMultipartImageFiles() error = %v", err)
+		}
+		_, _, err = multipartFilesToDataURLsWithLimits(files, "image", 1024, int64(len(pngBytes("first"))))
+		if err == nil || !strings.Contains(err.Error(), "total image edit upload size") {
+			t.Fatalf("error = %v, want cumulative limit error", err)
+		}
+	})
+}
+
+func TestBuildCodexImageEditRequestMultipartRejectsMultipleMasks(t *testing.T) {
+	c := multipartEditContext(t, nil, []multipartEditFile{
+		{field: "image", name: "source.png", contentType: "image/png", data: pngBytes("source")},
+		{field: "mask", name: "first-mask.png", contentType: "image/png", data: pngBytes("first-mask")},
+		{field: "mask", name: "second-mask.png", contentType: "image/png", data: pngBytes("second-mask")},
+	})
+	_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+	if err == nil || !strings.Contains(err.Error(), "only one mask") {
+		t.Fatalf("error = %v, want only one mask error", err)
+	}
+}
+
+func TestBuildCodexImageEditRequestMultipartAfterGinValidation(t *testing.T) {
+	c := multipartEditContext(t, map[string]string{"prompt": "edit"}, []multipartEditFile{{
+		field: "image", name: "source.png", contentType: "image/png", data: pngBytes("source"),
+	}})
+	if _, err := c.MultipartForm(); err != nil {
+		t.Fatalf("MultipartForm() error = %v", err)
+	}
+	converted, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+	if err != nil {
+		t.Fatalf("buildCodexImageResponsesRequest() error after gin multipart parsing = %v", err)
+	}
+	payload, err := common.Marshal(converted)
+	if err != nil {
+		t.Fatalf("marshal converted request: %v", err)
+	}
+	if !gjson.ParseBytes(payload).Get("input.0.content.1.image_url").Exists() {
+		t.Fatal("converted request has no image after gin multipart parsing")
 	}
 }
 
