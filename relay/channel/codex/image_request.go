@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,7 +31,9 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 		"action": "generate",
 		"model":  firstNonEmpty(request.Model, CodexImageModel),
 	}
-	applyImageToolOptions(tool, request, nil)
+	if err := applyImageToolOptions(tool, request, nil); err != nil {
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("apply image tool options: %w", err)
+	}
 
 	input, err := common.Marshal([]map[string]any{{
 		"type": "message",
@@ -41,31 +44,31 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 		}},
 	}})
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal input: %w", err)
 	}
 	include, err := common.Marshal([]string{"reasoning.encrypted_content"})
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal include: %w", err)
 	}
 	instructions, err := common.Marshal("")
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal instructions: %w", err)
 	}
 	parallelToolCalls, err := common.Marshal(true)
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal parallel_tool_calls: %w", err)
 	}
 	store, err := common.Marshal(false)
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal store: %w", err)
 	}
 	toolChoice, err := common.Marshal(map[string]string{"type": imageGenerationTool})
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal tool_choice: %w", err)
 	}
 	tools, err := common.Marshal([]map[string]any{tool})
 	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
+		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal tools: %w", err)
 	}
 
 	c.Set(contextKeyCodexImageResponseFormat, normalizeImageResponseFormat(request.ResponseFormat, nil))
@@ -86,15 +89,25 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 	}, nil
 }
 
-func applyImageToolOptions(tool map[string]any, request dto.ImageRequest, form *multipart.Form) {
+func applyImageToolOptions(tool map[string]any, request dto.ImageRequest, form *multipart.Form) error {
 	setStringToolOption(tool, "size", firstNonEmpty(firstFormValue(form, "size"), request.Size))
 	setStringToolOption(tool, "quality", firstNonEmpty(firstFormValue(form, "quality"), request.Quality))
-	setRawOrFormOption(tool, "background", request.Background, form)
-	setRawOrFormOption(tool, "output_format", request.OutputFormat, form)
-	setRawOrFormOption(tool, "output_compression", request.OutputCompression, form)
-	setRawOrFormOption(tool, "moderation", request.Moderation, form)
-	setRawOrFormOption(tool, "partial_images", request.PartialImages, form)
-	setRawOrFormOption(tool, "input_fidelity", request.InputFidelity, form)
+	for _, option := range []struct {
+		key string
+		raw json.RawMessage
+	}{
+		{key: "background", raw: request.Background},
+		{key: "output_format", raw: request.OutputFormat},
+		{key: "output_compression", raw: request.OutputCompression},
+		{key: "moderation", raw: request.Moderation},
+		{key: "partial_images", raw: request.PartialImages},
+		{key: "input_fidelity", raw: request.InputFidelity},
+	} {
+		if err := setRawOrFormOption(tool, option.key, option.raw, form); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func setStringToolOption(tool map[string]any, key, value string) {
@@ -103,24 +116,47 @@ func setStringToolOption(tool map[string]any, key, value string) {
 	}
 }
 
-func setRawOrFormOption(tool map[string]any, key string, raw json.RawMessage, form *multipart.Form) {
+func setRawOrFormOption(tool map[string]any, key string, raw json.RawMessage, form *multipart.Form) error {
 	if value := firstFormValue(form, key); value != "" {
+		if isIntegerImageToolOption(key) {
+			integer, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return fmt.Errorf("%s must be a base-10 integer: %w", key, err)
+			}
+			tool[key] = integer
+			return nil
+		}
 		setStringToolOption(tool, key, value)
-		return
+		return nil
 	}
-	setRawToolOption(tool, key, raw)
+	return setRawToolOption(tool, key, raw)
 }
 
-func setRawToolOption(tool map[string]any, key string, raw json.RawMessage) {
+func setRawToolOption(tool map[string]any, key string, raw json.RawMessage) error {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-		return
+		return nil
 	}
 
-	var value any
-	if err := common.Unmarshal(raw, &value); err == nil {
+	if isIntegerImageToolOption(key) {
+		var value int64
+		if err := common.Unmarshal(raw, &value); err != nil {
+			return fmt.Errorf("%s must be a JSON integer: %w", key, err)
+		}
 		tool[key] = value
+		return nil
 	}
+
+	var value string
+	if err := common.Unmarshal(raw, &value); err != nil {
+		return fmt.Errorf("%s must be a JSON string: %w", key, err)
+	}
+	tool[key] = value
+	return nil
+}
+
+func isIntegerImageToolOption(key string) bool {
+	return key == "output_compression" || key == "partial_images"
 }
 
 func firstFormValue(form *multipart.Form, key string) string {
