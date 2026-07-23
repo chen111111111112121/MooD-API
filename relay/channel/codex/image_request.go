@@ -75,6 +75,62 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 		return dto.OpenAIResponsesRequest{}, fmt.Errorf("apply image tool options: %w", err)
 	}
 
+	responseFormat, err := normalizeImageResponseFormat(request.ResponseFormat, form)
+	if err != nil {
+		return dto.OpenAIResponsesRequest{}, err
+	}
+	c.Set(contextKeyCodexImageResponseFormat, responseFormat)
+	return buildCodexImageToolResponsesRequest(content, tool)
+}
+
+func buildCodexResponsesImageShortcutRequest(request dto.OpenAIResponsesRequest, isCompact bool) (dto.OpenAIResponsesRequest, bool, error) {
+	if isCompact || strings.TrimSpace(request.Model) != CodexImageModel || hasImageGenerationTool(request.Tools) {
+		return dto.OpenAIResponsesRequest{}, false, nil
+	}
+
+	prompt := strings.TrimSpace(extractResponsesShortcutPrompt(request))
+	if prompt == "" {
+		return dto.OpenAIResponsesRequest{}, true, imageRequestClientErrorf("gpt-image-2 responses request requires a text input")
+	}
+	tool := map[string]any{
+		"type":   imageGenerationTool,
+		"action": "generate",
+		"model":  CodexImageModel,
+	}
+	converted, err := buildCodexImageToolResponsesRequest([]map[string]string{{
+		"type": "input_text",
+		"text": prompt,
+	}}, tool)
+	return converted, true, err
+}
+
+func extractResponsesShortcutPrompt(request dto.OpenAIResponsesRequest) string {
+	texts := make([]string, 0)
+	for _, input := range request.ParseInput() {
+		if input.Type == "input_text" && strings.TrimSpace(input.Text) != "" {
+			texts = append(texts, strings.TrimSpace(input.Text))
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+func hasImageGenerationTool(raw json.RawMessage) bool {
+	if len(raw) == 0 || common.GetJsonType(raw) != "array" {
+		return false
+	}
+	var tools []map[string]any
+	if err := common.Unmarshal(raw, &tools); err != nil {
+		return false
+	}
+	for _, tool := range tools {
+		if common.Interface2String(tool["type"]) == imageGenerationTool {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCodexImageToolResponsesRequest(content []map[string]string, tool map[string]any) (dto.OpenAIResponsesRequest, error) {
 	input, err := common.Marshal([]map[string]any{{
 		"type":    "message",
 		"role":    "user",
@@ -107,12 +163,6 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 	if err != nil {
 		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal tools: %w", err)
 	}
-
-	responseFormat, err := normalizeImageResponseFormat(request.ResponseFormat, form)
-	if err != nil {
-		return dto.OpenAIResponsesRequest{}, err
-	}
-	c.Set(contextKeyCodexImageResponseFormat, responseFormat)
 	return dto.OpenAIResponsesRequest{
 		Model:             defaultImagesMainModel,
 		Input:             input,
