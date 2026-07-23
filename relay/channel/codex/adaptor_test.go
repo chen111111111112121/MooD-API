@@ -254,6 +254,158 @@ func TestCodexAdaptorImageRoutingKeepsResponsesRoutes(t *testing.T) {
 	}
 }
 
+func TestCodexResponsesImageShortcut(t *testing.T) {
+	adaptor := &Adaptor{}
+	newContext := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		return c
+	}
+	responsesInfo := func(mode int) *relaycommon.RelayInfo {
+		return codexImageTestRelayInfo(mode, "https://chatgpt.example")
+	}
+
+	t.Run("converts direct image model string input", func(t *testing.T) {
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), responsesInfo(relayconstant.RelayModeResponses), dto.OpenAIResponsesRequest{
+			Model: CodexImageModel,
+			Input: json.RawMessage(`"draw a red fox"`),
+		})
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequest() error = %v", err)
+		}
+		request, ok := converted.(dto.OpenAIResponsesRequest)
+		if !ok {
+			t.Fatalf("converted request type = %T, want dto.OpenAIResponsesRequest", converted)
+		}
+		payload, err := common.Marshal(request)
+		if err != nil {
+			t.Fatalf("marshal converted request: %v", err)
+		}
+		if got := gjson.GetBytes(payload, "model").String(); got != defaultImagesMainModel {
+			t.Fatalf("model = %q, want %q", got, defaultImagesMainModel)
+		}
+		if got := gjson.GetBytes(payload, "tools.0.type").String(); got != imageGenerationTool {
+			t.Fatalf("tool type = %q, want %q", got, imageGenerationTool)
+		}
+		if got := gjson.GetBytes(payload, "tools.0.model").String(); got != CodexImageModel {
+			t.Fatalf("tool model = %q, want %q", got, CodexImageModel)
+		}
+		if got := gjson.GetBytes(payload, "input.0.content.0.text").String(); got != "draw a red fox" {
+			t.Fatalf("input text = %q, want draw a red fox", got)
+		}
+		if !gjson.GetBytes(payload, "stream").Bool() || gjson.GetBytes(payload, "store").Bool() {
+			t.Fatalf("stream/store = %s, want stream=true and store=false", payload)
+		}
+	})
+
+	t.Run("converts user message input", func(t *testing.T) {
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), responsesInfo(relayconstant.RelayModeResponses), dto.OpenAIResponsesRequest{
+			Model: CodexImageModel,
+			Input: json.RawMessage(`[{"role":"user","content":[{"type":"input_text","text":"draw a blue whale"}]}]`),
+		})
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequest() error = %v", err)
+		}
+		payload, err := common.Marshal(converted)
+		if err != nil {
+			t.Fatalf("marshal converted request: %v", err)
+		}
+		if got := gjson.GetBytes(payload, "input.0.content.0.text").String(); got != "draw a blue whale" {
+			t.Fatalf("input text = %q, want draw a blue whale", got)
+		}
+	})
+
+	t.Run("leaves other responses untouched", func(t *testing.T) {
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), responsesInfo(relayconstant.RelayModeResponses), dto.OpenAIResponsesRequest{
+			Model: "gpt-5.6-luna",
+			Input: json.RawMessage(`"draw a red fox"`),
+		})
+		if err != nil {
+			t.Fatalf("ConvertOpenAIResponsesRequest() error = %v", err)
+		}
+		request := converted.(dto.OpenAIResponsesRequest)
+		if request.Model != "gpt-5.6-luna" {
+			t.Fatalf("model = %q, want unchanged model", request.Model)
+		}
+	})
+
+	t.Run("does not override explicit image tool or compact requests", func(t *testing.T) {
+		explicitTools := json.RawMessage(`[{"type":"image_generation","model":"gpt-image-2"}]`)
+		for _, test := range []struct {
+			name  string
+			mode  int
+			tools json.RawMessage
+		}{
+			{name: "explicit tool", mode: relayconstant.RelayModeResponses, tools: explicitTools},
+			{name: "compact", mode: relayconstant.RelayModeResponsesCompact},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				converted, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), responsesInfo(test.mode), dto.OpenAIResponsesRequest{
+					Model: CodexImageModel,
+					Input: json.RawMessage(`"draw a red fox"`),
+					Tools: test.tools,
+				})
+				if err != nil {
+					t.Fatalf("ConvertOpenAIResponsesRequest() error = %v", err)
+				}
+				if got := converted.(dto.OpenAIResponsesRequest).Model; got != CodexImageModel {
+					t.Fatalf("model = %q, want unchanged direct model", got)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects missing direct image prompt", func(t *testing.T) {
+		_, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), responsesInfo(relayconstant.RelayModeResponses), dto.OpenAIResponsesRequest{Model: CodexImageModel})
+		if err == nil {
+			t.Fatal("ConvertOpenAIResponsesRequest() error = nil, want missing prompt error")
+		}
+	})
+}
+
+func TestCodexResponsesImageShortcutOutput(t *testing.T) {
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := codexImageTestRelayInfo(relayconstant.RelayModeResponses, "https://chatgpt.example")
+	info.IsStream = true
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+			`data: {"type":"response.output_text.delta","delta":"generating"}`,
+			`data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"aW1hZ2U=","output_format":"png"}}`,
+			`data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"aW1hZ2U=","output_format":"png"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`,
+			"data: [DONE]",
+			"",
+		}, "\n\n"))),
+	}
+
+	usage, apiErr := (&Adaptor{}).DoResponse(c, response, info)
+	if apiErr != nil {
+		t.Fatalf("DoResponse() error = %v", apiErr)
+	}
+	if got := usage.(*dto.Usage).TotalTokens; got != 3 {
+		t.Fatalf("TotalTokens = %d, want 3", got)
+	}
+	body := recorder.Body.String()
+	for _, want := range []string{
+		`"type":"response.output_text.delta"`,
+		`"delta":"generating"`,
+		`"type":"image_generation_call"`,
+		`"result":"aW1hZ2U="`,
+		`"output_format":"png"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("downstream Responses stream missing %s: %s", want, body)
+		}
+	}
+}
+
 func codexImageTestRelayInfo(mode int, baseURL string) *relaycommon.RelayInfo {
 	return &relaycommon.RelayInfo{
 		RelayMode: mode,
