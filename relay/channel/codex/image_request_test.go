@@ -238,6 +238,9 @@ func TestBuildCodexImageGenerationRequestRejectsInvalidRawOptions(t *testing.T) 
 			if err == nil || !strings.Contains(err.Error(), test.field) {
 				t.Fatalf("error = %v, want field-specific %q error", err, test.field)
 			}
+			if clientErr, ok := AsImageRequestClientError(err); !ok || clientErr.StatusCode != http.StatusBadRequest {
+				t.Fatalf("error = %#v, want typed HTTP 400 client error", err)
+			}
 		})
 	}
 }
@@ -404,6 +407,9 @@ func TestBuildCodexImageEditRequestRejectsNullJSONInputs(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), test.wantError) {
 				t.Fatalf("error = %v, want field-specific %q error", err, test.wantError)
 			}
+			if clientErr, ok := AsImageRequestClientError(err); !ok || clientErr.StatusCode != http.StatusBadRequest {
+				t.Fatalf("error = %#v, want typed HTTP 400 client error", err)
+			}
 		})
 	}
 }
@@ -423,6 +429,9 @@ func TestBuildCodexImageEditRequestRejectsMissingImage(t *testing.T) {
 	}, dto.ImageRequest{Prompt: "edit"})
 	if err == nil || !strings.Contains(err.Error(), "image is required") {
 		t.Fatalf("error = %v, want image is required", err)
+	}
+	if clientErr, ok := AsImageRequestClientError(err); !ok || clientErr.StatusCode != http.StatusBadRequest {
+		t.Fatalf("error = %#v, want typed HTTP 400 client error", err)
 	}
 }
 
@@ -530,6 +539,10 @@ func TestMultipartImageDataURLLimits(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "large.png") || !strings.Contains(err.Error(), "per-file limit 8 bytes") {
 			t.Fatalf("error = %v, want per-file limit error", err)
 		}
+		clientErr, ok := AsImageRequestClientError(err)
+		if !ok || clientErr.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("error = %#v, want typed HTTP 413 client error", err)
+		}
 	})
 
 	t.Run("rejects decoded files over their cumulative limit", func(t *testing.T) {
@@ -549,6 +562,77 @@ func TestMultipartImageDataURLLimits(t *testing.T) {
 		_, _, err = multipartFilesToDataURLsWithLimits(files, "image", 1024, int64(len(pngBytes("first"))))
 		if err == nil || !strings.Contains(err.Error(), "aggregate limit 13 bytes") {
 			t.Fatalf("error = %v, want cumulative limit error", err)
+		}
+		clientErr, ok := AsImageRequestClientError(err)
+		if !ok || clientErr.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("error = %#v, want typed HTTP 413 client error", err)
+		}
+	})
+
+	t.Run("keeps invalid internal limit unclassified", func(t *testing.T) {
+		_, _, err := imageDataURLFromReader("image", "source.png", bytes.NewReader(pngBytes("source")), -1)
+		if err == nil {
+			t.Fatal("imageDataURLFromReader() returned nil error")
+		}
+		if _, ok := AsImageRequestClientError(err); ok {
+			t.Fatalf("error = %#v, internal invalid limit must not be classified as client input", err)
+		}
+	})
+}
+
+func TestBuildCodexImageRequestValidatesResponseFormat(t *testing.T) {
+	tests := []struct {
+		name       string
+		format     string
+		wantStored string
+		wantError  bool
+	}{
+		{name: "empty defaults", format: "", wantStored: "b64_json"},
+		{name: "b64 normalized", format: " B64_JSON ", wantStored: "b64_json"},
+		{name: "url normalized", format: " URL ", wantStored: "url"},
+		{name: "rejects unsupported", format: "data_url", wantError: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c := httptestContext()
+			_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesGenerations,
+			}, dto.ImageRequest{
+				Model:          CodexImageModel,
+				Prompt:         "draw",
+				ResponseFormat: test.format,
+			})
+			if test.wantError {
+				if err == nil {
+					t.Fatal("buildCodexImageResponsesRequest() returned nil error")
+				}
+				clientErr, ok := AsImageRequestClientError(err)
+				if !ok || clientErr.StatusCode != http.StatusBadRequest {
+					t.Fatalf("error = %#v, want typed HTTP 400 client error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildCodexImageResponsesRequest() error = %v", err)
+			}
+			if got := c.GetString(contextKeyCodexImageResponseFormat); got != test.wantStored {
+				t.Fatalf("stored response format = %q, want %q", got, test.wantStored)
+			}
+		})
+	}
+
+	t.Run("multipart rejects unsupported", func(t *testing.T) {
+		c := multipartEditContext(t, map[string]string{
+			"response_format": "jpeg",
+		}, []multipartEditFile{{
+			field: "image", name: "source.png", contentType: "image/png", data: pngBytes("source"),
+		}})
+		_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeImagesEdits,
+		}, dto.ImageRequest{Prompt: "edit"})
+		clientErr, ok := AsImageRequestClientError(err)
+		if !ok || clientErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("error = %#v, want typed HTTP 400 client error", err)
 		}
 	})
 }

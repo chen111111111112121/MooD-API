@@ -1,17 +1,21 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/service"
@@ -155,6 +159,9 @@ func TestImageHelperIsolatesCodexRetryStateAndPreservesConvertedBodyAccounting(t
 	if info.UpstreamRequestBodySize != int64(len(codexRequest.body)) {
 		t.Errorf("Codex accounting size = %d, want %d", info.UpstreamRequestBodySize, len(codexRequest.body))
 	}
+	if got := info.GetFinalRequestRelayFormat(); got != types.RelayFormatOpenAIResponses {
+		t.Errorf("Codex final request format = %q, want %q", got, types.RelayFormatOpenAIResponses)
+	}
 	if int64(len(codexRequest.body)) == int64(len(rawBody)) {
 		t.Fatal("test fixture requires converted and original bodies to have different sizes")
 	}
@@ -182,6 +189,18 @@ func TestImageHelperIsolatesCodexRetryStateAndPreservesConvertedBodyAccounting(t
 	}
 	if info.UpstreamRequestBodySize != int64(len(rawBody)) {
 		t.Errorf("OpenAI retry accounting size = %d, want %d", info.UpstreamRequestBodySize, len(rawBody))
+	}
+	if got := info.GetFinalRequestRelayFormat(); got != types.RelayFormatOpenAIImage {
+		t.Errorf("OpenAI retry final request format = %q, want %q; chain=%v", got, types.RelayFormatOpenAIImage, info.RequestConversionChain)
+	}
+	wantChain := []types.RelayFormat{
+		types.RelayFormatOpenAIImage,
+		types.RelayFormatOpenAIResponses,
+		types.RelayFormatOpenAIImage,
+	}
+	if got := info.RequestConversionChain; len(got) != len(wantChain) ||
+		got[0] != wantChain[0] || got[1] != wantChain[1] || got[2] != wantChain[2] {
+		t.Errorf("request conversion chain = %v, want %v", got, wantChain)
 	}
 }
 
@@ -247,6 +266,200 @@ func TestImageHelperRestoresCodexStreamStateAfterSuccessfulResponse(t *testing.T
 	if len(response.Data) != 1 || response.Data[0].B64Json != "c3VjY2Vzcw==" {
 		t.Fatalf("downstream response = %#v", response)
 	}
+}
+
+func TestImageHelperRejectsInvalidCodexImageRequestsWithoutUpstream(t *testing.T) {
+	service.InitHttpClient()
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+
+	tests := []struct {
+		name    string
+		mode    int
+		request *dto.ImageRequest
+	}{
+		{
+			name: "edit missing image",
+			mode: relayconstant.RelayModeImagesEdits,
+			request: &dto.ImageRequest{
+				Model:  codex.CodexImageModel,
+				Prompt: "edit",
+			},
+		},
+		{
+			name: "edit malformed image JSON",
+			mode: relayconstant.RelayModeImagesEdits,
+			request: &dto.ImageRequest{
+				Model:  codex.CodexImageModel,
+				Prompt: "edit",
+				Image:  json.RawMessage(`123`),
+			},
+		},
+		{
+			name: "generation unsupported response format",
+			mode: relayconstant.RelayModeImagesGenerations,
+			request: &dto.ImageRequest{
+				Model:          codex.CodexImageModel,
+				Prompt:         "draw",
+				ResponseFormat: "data_url",
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, info := newInvalidCodexImageHelperContext(t, test.mode, test.request, upstream.URL, "application/json", []byte(`{}`))
+			apiErr := ImageHelper(c, info)
+			if apiErr == nil || apiErr.StatusCode != http.StatusBadRequest {
+				t.Fatalf("ImageHelper() error = %#v, want HTTP 400", apiErr)
+			}
+			if !types.IsSkipRetryError(apiErr) {
+				t.Fatalf("ImageHelper() error = %#v, want skip retry", apiErr)
+			}
+		})
+	}
+
+	t.Run("edit rejects non-image upload", func(t *testing.T) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		_ = writer.WriteField("model", codex.CodexImageModel)
+		_ = writer.WriteField("prompt", "edit")
+		part, err := writer.CreateFormFile("image", "not-image.txt")
+		if err != nil {
+			t.Fatalf("CreateFormFile() error = %v", err)
+		}
+		_, _ = part.Write([]byte("plain text"))
+		if err := writer.Close(); err != nil {
+			t.Fatalf("close multipart writer: %v", err)
+		}
+		request := &dto.ImageRequest{Model: codex.CodexImageModel, Prompt: "edit"}
+		c, info := newInvalidCodexImageHelperContext(
+			t,
+			relayconstant.RelayModeImagesEdits,
+			request,
+			upstream.URL,
+			writer.FormDataContentType(),
+			body.Bytes(),
+		)
+		apiErr := ImageHelper(c, info)
+		if apiErr == nil || apiErr.StatusCode != http.StatusBadRequest || !types.IsSkipRetryError(apiErr) {
+			t.Fatalf("ImageHelper() error = %#v, want non-retryable HTTP 400", apiErr)
+		}
+	})
+
+	t.Run("edit rejects aggregate upload over project limit", func(t *testing.T) {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		_ = writer.WriteField("model", codex.CodexImageModel)
+		_ = writer.WriteField("prompt", "edit")
+		image := append(
+			[]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
+			bytes.Repeat([]byte{0}, 600<<10)...,
+		)
+		for _, name := range []string{"first.png", "second.png"} {
+			part, err := writer.CreateFormFile("image[]", name)
+			if err != nil {
+				t.Fatalf("CreateFormFile(%q) error = %v", name, err)
+			}
+			if _, err := part.Write(image); err != nil {
+				t.Fatalf("write %q: %v", name, err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatalf("close multipart writer: %v", err)
+		}
+		request := &dto.ImageRequest{Model: codex.CodexImageModel, Prompt: "edit"}
+		c, info := newInvalidCodexImageHelperContext(
+			t,
+			relayconstant.RelayModeImagesEdits,
+			request,
+			upstream.URL,
+			writer.FormDataContentType(),
+			body.Bytes(),
+		)
+		form, err := common.ParseMultipartFormReusable(c)
+		if err != nil {
+			t.Fatalf("ParseMultipartFormReusable() error = %v", err)
+		}
+		defer form.RemoveAll()
+		c.Request.MultipartForm = form
+
+		previousMaxRequestBodyMB := constant.MaxRequestBodyMB
+		constant.MaxRequestBodyMB = 1
+		defer func() {
+			constant.MaxRequestBodyMB = previousMaxRequestBodyMB
+		}()
+
+		apiErr := ImageHelper(c, info)
+		if apiErr == nil || apiErr.StatusCode != http.StatusRequestEntityTooLarge ||
+			!types.IsSkipRetryError(apiErr) {
+			t.Fatalf("ImageHelper() error = %#v, want non-retryable HTTP 413", apiErr)
+		}
+	})
+
+	if got := upstreamCalls.Load(); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0", got)
+	}
+}
+
+func TestImageConversionErrorKeepsInternalFailuresRetryable(t *testing.T) {
+	apiErr := imageConversionError(context.DeadlineExceeded)
+	if apiErr == nil || apiErr.StatusCode == http.StatusBadRequest ||
+		apiErr.StatusCode == http.StatusRequestEntityTooLarge || types.IsSkipRetryError(apiErr) {
+		t.Fatalf("imageConversionError() = %#v, want retryable internal conversion error", apiErr)
+	}
+}
+
+func TestImageConversionErrorMapsUploadLimitsToNonRetryable413(t *testing.T) {
+	apiErr := imageConversionError(&codex.ImageRequestClientError{
+		StatusCode: http.StatusRequestEntityTooLarge,
+		Err:        context.DeadlineExceeded,
+	})
+	if apiErr == nil || apiErr.StatusCode != http.StatusRequestEntityTooLarge ||
+		!types.IsSkipRetryError(apiErr) ||
+		apiErr.GetErrorCode() != types.ErrorCodeReadRequestBodyFailed {
+		t.Fatalf("imageConversionError() = %#v, want non-retryable request-too-large error", apiErr)
+	}
+}
+
+func newInvalidCodexImageHelperContext(
+	t *testing.T,
+	mode int,
+	request *dto.ImageRequest,
+	upstreamURL string,
+	contentType string,
+	body []byte,
+) (*gin.Context, *relaycommon.RelayInfo) {
+	t.Helper()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	path := "/v1/images/generations"
+	if mode == relayconstant.RelayModeImagesEdits {
+		path = "/v1/images/edits"
+	}
+	c.Request = httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+	c.Request.Header.Set("Content-Type", contentType)
+	if _, err := common.GetBodyStorage(c); err != nil {
+		t.Fatalf("prime body storage: %v", err)
+	}
+	info := &relaycommon.RelayInfo{
+		RelayMode:       mode,
+		RelayFormat:     types.RelayFormatOpenAIImage,
+		OriginModelName: codex.CodexImageModel,
+		RequestURLPath:  path,
+		Request:         request,
+	}
+	info.InitRequestConversionChain()
+	setImageHelperChannel(
+		c,
+		constant.ChannelTypeCodex,
+		upstreamURL,
+		`{"access_token":"access-token","account_id":"account-id"}`,
+		nil,
+	)
+	return c, info
 }
 
 func captureImageHelperRequest(t *testing.T, r *http.Request) struct {

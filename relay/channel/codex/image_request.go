@@ -59,7 +59,7 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 			defer form.RemoveAll()
 		}
 		if len(images) == 0 {
-			return dto.OpenAIResponsesRequest{}, fmt.Errorf("image is required")
+			return dto.OpenAIResponsesRequest{}, imageRequestClientErrorf("image is required")
 		}
 		for _, imageURL := range images {
 			content = append(content, map[string]string{
@@ -108,7 +108,11 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 		return dto.OpenAIResponsesRequest{}, fmt.Errorf("marshal tools: %w", err)
 	}
 
-	c.Set(contextKeyCodexImageResponseFormat, normalizeImageResponseFormat(request.ResponseFormat, form))
+	responseFormat, err := normalizeImageResponseFormat(request.ResponseFormat, form)
+	if err != nil {
+		return dto.OpenAIResponsesRequest{}, err
+	}
+	c.Set(contextKeyCodexImageResponseFormat, responseFormat)
 	return dto.OpenAIResponsesRequest{
 		Model:             defaultImagesMainModel,
 		Input:             input,
@@ -158,7 +162,7 @@ func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string,
 		if files := form.File["mask"]; len(files) > 0 {
 			if len(files) > 1 {
 				cleanupOwnedForm()
-				return nil, "", nil, false, fmt.Errorf("only one mask file is allowed")
+				return nil, "", nil, false, imageRequestClientErrorf("only one mask file is allowed")
 			}
 			if files[0].Size > totalLimit-totalSize {
 				cleanupOwnedForm()
@@ -217,7 +221,7 @@ func collectMultipartImageFiles(form *multipart.Form) ([]*multipart.FileHeader, 
 		}
 		if ok {
 			if existing, exists := seenIndexes[index]; exists {
-				return nil, fmt.Errorf("duplicate image index %d in %q and %q", index, existing, field)
+				return nil, imageRequestClientErrorf("duplicate image index %d in %q and %q", index, existing, field)
 			}
 			seenIndexes[index] = field
 			indexedFields = append(indexedFields, indexedField{field: field, index: index})
@@ -245,7 +249,7 @@ func indexedImageFieldIndex(field string) (uint64, bool, error) {
 	}
 	parsed, err := strconv.ParseUint(index, 10, 64)
 	if err != nil {
-		return 0, false, fmt.Errorf("image index %q is out of range", index)
+		return 0, false, imageRequestClientErrorf("image index %q is out of range", index)
 	}
 	return parsed, true, nil
 }
@@ -299,7 +303,7 @@ func multipartFileToDataURLWithLimit(field string, header *multipart.FileHeader,
 
 func imageDataURLFromReader(field, filename string, reader io.Reader, limit int64) (string, int64, error) {
 	if limit < 0 {
-		return "", 0, perFileImageEditLimitError(field, filename, limit)
+		return "", 0, fmt.Errorf("invalid %s file read limit for %q: %d", field, filename, limit)
 	}
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if err != nil {
@@ -310,17 +314,17 @@ func imageDataURLFromReader(field, filename string, reader io.Reader, limit int6
 	}
 	contentType := http.DetectContentType(data)
 	if !strings.HasPrefix(contentType, "image/") {
-		return "", 0, fmt.Errorf("%s file %q is not an image (detected %s)", field, filename, contentType)
+		return "", 0, imageRequestClientErrorf("%s file %q is not an image (detected %s)", field, filename, contentType)
 	}
 	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), int64(len(data)), nil
 }
 
 func perFileImageEditLimitError(field, filename string, limit int64) error {
-	return fmt.Errorf("%s file %q exceeds per-file limit %s", field, filename, formatImageEditLimit(limit))
+	return imageRequestTooLargeErrorf("%s file %q exceeds per-file limit %s", field, filename, formatImageEditLimit(limit))
 }
 
 func aggregateImageEditLimitError(limit int64) error {
-	return fmt.Errorf("total image edit upload size exceeds aggregate limit %s", formatImageEditLimit(limit))
+	return imageRequestTooLargeErrorf("total image edit upload size exceeds aggregate limit %s", formatImageEditLimit(limit))
 }
 
 func formatImageEditLimit(limit int64) string {
@@ -345,7 +349,7 @@ func parseImageReference(raw json.RawMessage, field string) (string, error) {
 		return "", nil
 	}
 	if bytes.Equal(raw, []byte("null")) {
-		return "", fmt.Errorf("%s must not be null", field)
+		return "", imageRequestClientErrorf("%s must not be null", field)
 	}
 
 	var value string
@@ -356,10 +360,10 @@ func parseImageReference(raw json.RawMessage, field string) (string, error) {
 		ImageURL string `json:"image_url"`
 	}
 	if err := common.Unmarshal(raw, &object); err != nil {
-		return "", fmt.Errorf("%s must be a JSON string or object with image_url: %w", field, err)
+		return "", imageRequestClientErrorf("%s must be a JSON string or object with image_url: %v", field, err)
 	}
 	if value = strings.TrimSpace(object.ImageURL); value == "" {
-		return "", fmt.Errorf("%s object must contain a non-empty image_url", field)
+		return "", imageRequestClientErrorf("%s object must contain a non-empty image_url", field)
 	}
 	return value, nil
 }
@@ -370,11 +374,11 @@ func parseImageReferences(raw json.RawMessage, field string) ([]string, error) {
 		return nil, nil
 	}
 	if bytes.Equal(raw, []byte("null")) {
-		return nil, fmt.Errorf("%s must not be null", field)
+		return nil, imageRequestClientErrorf("%s must not be null", field)
 	}
 	var items []json.RawMessage
 	if err := common.Unmarshal(raw, &items); err != nil {
-		return nil, fmt.Errorf("%s must be a JSON array: %w", field, err)
+		return nil, imageRequestClientErrorf("%s must be a JSON array: %v", field, err)
 	}
 	images := make([]string, 0, len(items))
 	for index, item := range items {
@@ -421,7 +425,7 @@ func setRawOrFormOption(tool map[string]any, key string, raw json.RawMessage, fo
 		if isIntegerImageToolOption(key) {
 			integer, err := strconv.ParseInt(value, 10, 64)
 			if err != nil {
-				return fmt.Errorf("%s must be a base-10 integer: %w", key, err)
+				return imageRequestClientErrorf("%s must be a base-10 integer: %v", key, err)
 			}
 			tool[key] = integer
 			return nil
@@ -441,7 +445,7 @@ func setRawToolOption(tool map[string]any, key string, raw json.RawMessage) erro
 	if isIntegerImageToolOption(key) {
 		var value int64
 		if err := common.Unmarshal(raw, &value); err != nil {
-			return fmt.Errorf("%s must be a JSON integer: %w", key, err)
+			return imageRequestClientErrorf("%s must be a JSON integer: %v", key, err)
 		}
 		tool[key] = value
 		return nil
@@ -449,7 +453,7 @@ func setRawToolOption(tool map[string]any, key string, raw json.RawMessage) erro
 
 	var value string
 	if err := common.Unmarshal(raw, &value); err != nil {
-		return fmt.Errorf("%s must be a JSON string: %w", key, err)
+		return imageRequestClientErrorf("%s must be a JSON string: %v", key, err)
 	}
 	tool[key] = value
 	return nil
@@ -475,10 +479,14 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func normalizeImageResponseFormat(requestFormat string, form *multipart.Form) string {
-	format := firstNonEmpty(firstFormValue(form, "response_format"), requestFormat)
-	if format == "" {
-		return "b64_json"
+func normalizeImageResponseFormat(requestFormat string, form *multipart.Form) (string, error) {
+	format := strings.ToLower(firstNonEmpty(firstFormValue(form, "response_format"), requestFormat))
+	switch format {
+	case "":
+		return "b64_json", nil
+	case "b64_json", "url":
+		return format, nil
+	default:
+		return "", imageRequestClientErrorf("response_format must be one of b64_json or url")
 	}
-	return strings.ToLower(format)
 }

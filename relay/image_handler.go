@@ -56,7 +56,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 	) {
 		convertedRequest, err := adaptor.ConvertImageRequest(c, info, *request)
 		if err != nil {
-			return types.NewError(err, types.ErrorCodeConvertRequestFailed)
+			return imageConversionError(err)
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 
@@ -88,6 +88,7 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			requestBody = body
 		}
 	} else {
+		relaycommon.AppendRequestConversionFromRequest(info, request)
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -173,6 +174,22 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 
 	service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
 	return nil
+}
+
+func imageConversionError(err error) *types.NewAPIError {
+	if clientErr, ok := codex.AsImageRequestClientError(err); ok {
+		errorCode := types.ErrorCodeInvalidRequest
+		if clientErr.StatusCode == http.StatusRequestEntityTooLarge {
+			errorCode = types.ErrorCodeReadRequestBodyFailed
+		}
+		return types.NewErrorWithStatusCode(
+			clientErr,
+			errorCode,
+			clientErr.StatusCode,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return types.NewError(err, types.ErrorCodeConvertRequestFailed)
 }
 
 func shouldConvertImageRequest(info *relaycommon.RelayInfo, globalPassThrough, channelPassThrough bool) bool {
