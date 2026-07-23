@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -111,6 +112,112 @@ func TestParseCodexImageResponseSSEPrecedence(t *testing.T) {
 	}
 }
 
+func TestParseCodexImageResponseKeepsLatestPartialPerOutput(t *testing.T) {
+	resp := codexImageHTTPResponse("text/event-stream", strings.Join([]string{
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
+		"",
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-b","output_index":1,"partial_image_index":0,"partial_image_b64":"Qg=="}`,
+		"",
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":2,"partial_image_b64":"Qw=="}`,
+		"",
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":1,"partial_image_b64":"RA=="}`,
+		"",
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-b","output_index":1,"partial_image_index":0,"partial_image_b64":"RQ=="}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n"))
+
+	imageResponse, err := parseCodexImageResponse(newCodexImageResponseContext("b64_json"), resp)
+	if err != nil {
+		t.Fatalf("parseCodexImageResponse() error = %v", err)
+	}
+	if len(imageResponse.Data) != 2 {
+		t.Fatalf("len(Data) = %d, want 2", len(imageResponse.Data))
+	}
+	if imageResponse.Data[0].B64Json != "Qw==" || imageResponse.Data[1].B64Json != "Qg==" {
+		t.Fatalf("partial results = %#v, want latest item-a then item-b", imageResponse.Data)
+	}
+}
+
+func TestParseCodexImageResponseDeduplicatesDoneItemsAndKeepsInterleavedOutputs(t *testing.T) {
+	resp := codexImageHTTPResponse("text/event-stream", strings.Join([]string{
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
+		"",
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-b","output_index":1,"partial_image_index":0,"partial_image_b64":"Qg=="}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":1,"item":{"id":"item-b","type":"image_generation_call","result":"Qw=="}}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"item-a","type":"image_generation_call","result":"RA=="}}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"item-a","type":"image_generation_call","result":"RQ=="}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n"))
+
+	imageResponse, err := parseCodexImageResponse(newCodexImageResponseContext("b64_json"), resp)
+	if err != nil {
+		t.Fatalf("parseCodexImageResponse() error = %v", err)
+	}
+	if len(imageResponse.Data) != 2 {
+		t.Fatalf("len(Data) = %d, want 2", len(imageResponse.Data))
+	}
+	if imageResponse.Data[0].B64Json != "RA==" || imageResponse.Data[1].B64Json != "Qw==" {
+		t.Fatalf("done results = %#v, want output_index order without duplicate item-a", imageResponse.Data)
+	}
+}
+
+func TestParseCodexImageResponseCorrelatesItemIDAndOutputIndexAliases(t *testing.T) {
+	resp := codexImageHTTPResponse("text/event-stream", strings.Join([]string{
+		`data: {"type":"response.image_generation_call.partial_image","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"item-a","type":"image_generation_call","result":"Qg=="}}`,
+		"",
+		`data: {"type":"response.output_item.done","item":{"id":"item-a","type":"image_generation_call","result":"Qw=="}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n"))
+
+	imageResponse, err := parseCodexImageResponse(newCodexImageResponseContext("b64_json"), resp)
+	if err != nil {
+		t.Fatalf("parseCodexImageResponse() error = %v", err)
+	}
+	if len(imageResponse.Data) != 1 {
+		t.Fatalf("len(Data) = %d, want 1 correlated output", len(imageResponse.Data))
+	}
+	if imageResponse.Data[0].B64Json != "Qg==" {
+		t.Fatalf("B64Json = %q, want first done result", imageResponse.Data[0].B64Json)
+	}
+}
+
+func TestParseCodexImageResponseCompletedReplacesPartialAndDoneWithoutDuplicates(t *testing.T) {
+	resp := codexImageHTTPResponse("text/event-stream", strings.Join([]string{
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"item-a","type":"image_generation_call","result":"Qg=="}}`,
+		"",
+		`data: {"type":"response.completed","response":{"output":[{"id":"item-a","type":"image_generation_call","result":"Qw=="},{"id":"item-b","type":"image_generation_call","result":"RA=="}]}}`,
+		"",
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"item-a","type":"image_generation_call","result":"RQ=="}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n"))
+
+	imageResponse, err := parseCodexImageResponse(newCodexImageResponseContext("b64_json"), resp)
+	if err != nil {
+		t.Fatalf("parseCodexImageResponse() error = %v", err)
+	}
+	if len(imageResponse.Data) != 2 {
+		t.Fatalf("len(Data) = %d, want 2", len(imageResponse.Data))
+	}
+	if imageResponse.Data[0].B64Json != "Qw==" || imageResponse.Data[1].B64Json != "RA==" {
+		t.Fatalf("completed results = %#v", imageResponse.Data)
+	}
+}
+
 func TestParseCodexImageResponseSSEOutputItemDoneUsesCompletedUsage(t *testing.T) {
 	resp := codexImageHTTPResponse("text/event-stream", strings.Join([]string{
 		`data: {"type":"response.output_item.done","item":{"type":"image_generation_call","result":"ZG9uZQ==","revised_prompt":"done prompt"}}`,
@@ -166,6 +273,24 @@ func TestParseCodexImageResponseJSONMultipleImagesAsDataURLs(t *testing.T) {
 	assertCodexImageUsage(t, imageResponse.Usage, 4, 6, 10)
 }
 
+func TestParseCodexImageResponsePreservesResponsesMetadata(t *testing.T) {
+	resp := codexImageHTTPResponse("application/json", `{
+		"output":[{"type":"image_generation_call","result":"aW1hZ2U="}],
+		"metadata":{"request_kind":"image","trace_id":"trace-123"}
+	}`)
+	imageResponse, err := parseCodexImageResponse(newCodexImageResponseContext("b64_json"), resp)
+	if err != nil {
+		t.Fatalf("parseCodexImageResponse() error = %v", err)
+	}
+	var metadata map[string]string
+	if err := json.Unmarshal(imageResponse.Metadata, &metadata); err != nil {
+		t.Fatalf("decode Metadata: %v", err)
+	}
+	if metadata["request_kind"] != "image" || metadata["trace_id"] != "trace-123" {
+		t.Fatalf("Metadata = %#v", metadata)
+	}
+}
+
 func TestParseCodexImageResponseB64StripsDataURLPrefix(t *testing.T) {
 	resp := codexImageHTTPResponse("application/json", `{
 		"output":[{"type":"image_generation_call","result":"data:image/png;base64,Ynl0ZXM="}]
@@ -176,6 +301,115 @@ func TestParseCodexImageResponseB64StripsDataURLPrefix(t *testing.T) {
 	}
 	if got := imageResponse.Data[0].B64Json; got != "Ynl0ZXM=" {
 		t.Fatalf("B64Json = %q, want raw base64", got)
+	}
+}
+
+func TestCodexImageHandlerRejectsMalformedImageResults(t *testing.T) {
+	tests := []struct {
+		name   string
+		result string
+	}{
+		{name: "arbitrary string", result: "not-base64!"},
+		{name: "non image data URL", result: "data:text/plain;base64,SGk="},
+		{name: "missing base64 marker", result: "data:image/png,SGk="},
+		{name: "missing comma", result: "data:image/png;base64"},
+		{name: "invalid data URL base64", result: "data:image/png;base64,%%%"},
+		{name: "empty data URL payload", result: "data:image/png;base64,"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set(contextKeyCodexImageResponseFormat, "url")
+			body, err := json.Marshal(map[string]any{
+				"output": []map[string]any{{
+					"type":   "image_generation_call",
+					"result": test.result,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("marshal fixture: %v", err)
+			}
+
+			_, apiErr := CodexImageHandler(
+				c,
+				codexImageHTTPResponse("application/json", string(body)),
+				&relaycommon.RelayInfo{},
+			)
+			if apiErr == nil {
+				t.Fatal("CodexImageHandler() error = nil")
+			}
+			if apiErr.StatusCode != http.StatusBadGateway {
+				t.Fatalf("StatusCode = %d, want %d", apiErr.StatusCode, http.StatusBadGateway)
+			}
+			openAIError := apiErr.ToOpenAIError()
+			if openAIError.Type != string(types.ErrorCodeBadResponseBody) {
+				t.Fatalf("type = %q, want %q", openAIError.Type, types.ErrorCodeBadResponseBody)
+			}
+		})
+	}
+}
+
+func TestParseCodexImageResponseNormalizesValidImagePayloads(t *testing.T) {
+	tests := []struct {
+		name           string
+		responseFormat string
+		result         string
+		outputFormat   string
+		wantB64        string
+		wantURL        string
+	}{
+		{
+			name:           "raw base64 to b64_json",
+			responseFormat: "b64_json",
+			result:         "SGk=",
+			wantB64:        "SGk=",
+		},
+		{
+			name:           "image data URL to b64_json",
+			responseFormat: "b64_json",
+			result:         "data:image/webp;base64,SGk=",
+			wantB64:        "SGk=",
+		},
+		{
+			name:           "raw base64 to URL",
+			responseFormat: "url",
+			result:         "SGk=",
+			outputFormat:   "jpeg",
+			wantURL:        "data:image/jpeg;base64,SGk=",
+		},
+		{
+			name:           "canonical image data URL",
+			responseFormat: "url",
+			result:         "DATA:IMAGE/PNG;BASE64,SGk=",
+			wantURL:        "data:image/png;base64,SGk=",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{
+				"output": []map[string]any{{
+					"type":          "image_generation_call",
+					"result":        test.result,
+					"output_format": test.outputFormat,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("marshal fixture: %v", err)
+			}
+			imageResponse, err := parseCodexImageResponse(
+				newCodexImageResponseContext(test.responseFormat),
+				codexImageHTTPResponse("application/json", string(body)),
+			)
+			if err != nil {
+				t.Fatalf("parseCodexImageResponse() error = %v", err)
+			}
+			if imageResponse.Data[0].B64Json != test.wantB64 || imageResponse.Data[0].Url != test.wantURL {
+				t.Fatalf("image data = %#v, want b64=%q url=%q", imageResponse.Data[0], test.wantB64, test.wantURL)
+			}
+		})
 	}
 }
 
@@ -202,6 +436,50 @@ func TestCodexImageHandlerWritesOpenAIImageResponse(t *testing.T) {
 	}
 	if got := imageResponse.Data[0].B64Json; got != "aW1hZ2U=" {
 		t.Fatalf("B64Json = %q", got)
+	}
+}
+
+func TestCodexImageHandlerConsumesSSETailAndClosesBody(t *testing.T) {
+	body := &oneByteTrackingReadCloser{data: strings.Join([]string{
+		`data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"SGk="}]}}`,
+		"",
+		`data: {"type":"response.created","response":{"id":"tail-event"}}`,
+		"",
+		"data: [DONE]",
+		"",
+		"UNREAD_AFTER_DONE",
+	}, "\n")}
+	resp := codexImageHTTPResponse("text/event-stream", "")
+	resp.Body = body
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Set(contextKeyCodexImageResponseFormat, "b64_json")
+
+	_, apiErr := CodexImageHandler(c, resp, &relaycommon.RelayInfo{})
+	if apiErr != nil {
+		t.Fatalf("CodexImageHandler() error = %v", apiErr)
+	}
+	if !body.closed {
+		t.Fatal("response body was not closed")
+	}
+	consumed := body.data[:body.offset]
+	if !strings.Contains(consumed, "data: [DONE]") {
+		t.Fatalf("handler stopped before [DONE], consumed %q", consumed)
+	}
+	if strings.Contains(consumed, "UNREAD_AFTER_DONE") {
+		t.Fatalf("handler consumed beyond [DONE]: %q", consumed)
+	}
+}
+
+func TestCollectCodexImageSSEBoundsTotalTailConsumption(t *testing.T) {
+	completed := `data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"SGk="}]}}` + "\n\n"
+	tail := "data: " + strings.Repeat("x", 80) + "\n\n"
+	limit := int64(len(completed) + 20)
+	var accumulator codexImageAccumulator
+
+	err := collectCodexImageSSE(strings.NewReader(completed+tail+"data: [DONE]\n\n"), limit, &accumulator)
+	if err == nil || !strings.Contains(err.Error(), "total") {
+		t.Fatalf("error = %v, want total response limit error", err)
 	}
 }
 
@@ -384,6 +662,61 @@ func TestCodexErrorHandlerParsesJSONSSEPlainAndEmpty(t *testing.T) {
 	}
 }
 
+func TestCodexErrorHandlerParsesMultilineSSEEvent(t *testing.T) {
+	body := strings.Join([]string{
+		"event: response.failed",
+		`data: {"type":"response.failed","response":{"error":`,
+		`data: {"message":"multiline failure",`,
+		`data: "type":"image_generation_error","code":"multiline_error"}}}`,
+		"",
+	}, "\n")
+	apiErr := CodexErrorHandler(codexImageHTTPResponseWithStatus(
+		"text/event-stream",
+		body,
+		http.StatusUnprocessableEntity,
+	))
+	if apiErr == nil {
+		t.Fatal("CodexErrorHandler() returned nil")
+	}
+	openAIError := apiErr.ToOpenAIError()
+	if openAIError.Message != "multiline failure" ||
+		openAIError.Type != "image_generation_error" ||
+		stringCode(openAIError.Code) != "multiline_error" {
+		t.Fatalf("OpenAI error = %#v", openAIError)
+	}
+}
+
+func TestParseCodexJSONErrorIgnoresArbitraryStrings(t *testing.T) {
+	parsed, ok := parseCodexJSONError([]byte(`{
+		"request_id":"req-should-not-be-message",
+		"status":"failed",
+		"context":{"region":"us-east","trace_id":"trace-should-not-be-message"}
+	}`))
+	if ok {
+		t.Fatalf("parseCodexJSONError() = %#v, true; want no recognized error message", parsed)
+	}
+}
+
+func TestParseCodexJSONErrorUsesKnownDescriptionAndPreservesTypeCode(t *testing.T) {
+	parsed, ok := parseCodexJSONError([]byte(`{
+		"request_id":"req-should-not-be-message",
+		"error":{
+			"error_description":"known failure",
+			"type":"image_generation_error",
+			"code":"known_code",
+			"context":{"status":"failed"}
+		}
+	}`))
+	if !ok {
+		t.Fatal("parseCodexJSONError() ok = false")
+	}
+	if parsed.Message != "known failure" ||
+		parsed.Type != "image_generation_error" ||
+		stringCode(parsed.Code) != "known_code" {
+		t.Fatalf("parsed error = %#v", parsed)
+	}
+}
+
 func TestCodexErrorHandlerTruncatesBodyAt2048Bytes(t *testing.T) {
 	body := strings.Repeat("x", codexErrorBodyLimit) + "SECRET_TAIL"
 	apiErr := CodexErrorHandler(codexImageHTTPResponseWithStatus("text/plain", body, http.StatusBadGateway))
@@ -446,4 +779,27 @@ func stringCode(code any) string {
 	}
 	data, _ := json.Marshal(code)
 	return string(data)
+}
+
+type oneByteTrackingReadCloser struct {
+	data   string
+	offset int
+	closed bool
+}
+
+func (r *oneByteTrackingReadCloser) Read(p []byte) (int, error) {
+	if r.offset >= len(r.data) {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	p[0] = r.data[r.offset]
+	r.offset++
+	return 1, nil
+}
+
+func (r *oneByteTrackingReadCloser) Close() error {
+	r.closed = true
+	return nil
 }

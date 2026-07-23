@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/QuantumNous/new-api/service"
@@ -77,13 +78,8 @@ func readCodexErrorPreview(reader io.Reader) ([]byte, bool, error) {
 
 func parseCodexErrorBody(body []byte, contentType string) (types.OpenAIError, bool) {
 	if isEventStream(contentType) || bytes.Contains(body, []byte("data:")) {
-		for _, line := range bytes.Split(body, []byte{'\n'}) {
-			line = bytes.TrimSpace(line)
-			if !bytes.HasPrefix(line, []byte("data:")) {
-				continue
-			}
-			data := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-			if len(data) == 0 || bytes.Equal(data, []byte("[DONE]")) {
+		for _, data := range codexSSEDataFrames(body) {
+			if len(data) == 0 || bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
 				continue
 			}
 			if parsed, ok := parseCodexJSONError(data); ok {
@@ -92,6 +88,37 @@ func parseCodexErrorBody(body []byte, contentType string) (types.OpenAIError, bo
 		}
 	}
 	return parseCodexJSONError(bytes.TrimSpace(body))
+}
+
+func codexSSEDataFrames(body []byte) [][]byte {
+	var (
+		frames    [][]byte
+		dataLines [][]byte
+	)
+	flush := func() {
+		if len(dataLines) == 0 {
+			return
+		}
+		frames = append(frames, bytes.Join(dataLines, []byte{'\n'}))
+		dataLines = nil
+	}
+	for _, rawLine := range bytes.Split(body, []byte{'\n'}) {
+		line := bytes.TrimSuffix(rawLine, []byte{'\r'})
+		if len(line) == 0 {
+			flush()
+			continue
+		}
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		data := bytes.TrimPrefix(line, []byte("data:"))
+		if len(data) > 0 && data[0] == ' ' {
+			data = data[1:]
+		}
+		dataLines = append(dataLines, append([]byte(nil), data...))
+	}
+	flush()
+	return frames
 }
 
 func parseCodexJSONError(data []byte) (types.OpenAIError, bool) {
@@ -126,11 +153,22 @@ func extractCodexJSONError(value any, depth int) (types.OpenAIError, bool) {
 			}
 		}
 		if response, exists := typed["response"]; exists {
-			if parsed, ok := extractCodexJSONError(response, depth+1); ok {
-				return inheritCodexErrorFields(parsed, typed), true
+			if isCodexJSONContainer(response) {
+				if parsed, ok := extractCodexJSONError(response, depth+1); ok {
+					return inheritCodexErrorFields(parsed, typed), true
+				}
 			}
 		}
-		for _, field := range []string{"message", "detail", "msg", "error_msg", "err"} {
+		for _, field := range []string{
+			"message",
+			"error_description",
+			"detail",
+			"description",
+			"reason",
+			"msg",
+			"error_msg",
+			"err",
+		} {
 			if message := stringField(typed, field); message != "" {
 				return types.OpenAIError{
 					Message: message,
@@ -139,23 +177,39 @@ func extractCodexJSONError(value any, depth int) (types.OpenAIError, bool) {
 				}, true
 			}
 		}
-		for _, nested := range typed {
-			if parsed, ok := extractCodexJSONError(nested, depth+1); ok {
+		keys := make([]string, 0, len(typed))
+		for key, nested := range typed {
+			if key == "error" || key == "response" || !isCodexJSONContainer(nested) {
+				continue
+			}
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if parsed, ok := extractCodexJSONError(typed[key], depth+1); ok {
 				return inheritCodexErrorFields(parsed, typed), true
 			}
 		}
 	case []any:
 		for _, nested := range typed {
+			if !isCodexJSONContainer(nested) {
+				continue
+			}
 			if parsed, ok := extractCodexJSONError(nested, depth+1); ok {
 				return parsed, true
 			}
 		}
-	case string:
-		if message := strings.TrimSpace(typed); message != "" {
-			return types.OpenAIError{Message: message}, true
-		}
 	}
 	return types.OpenAIError{}, false
+}
+
+func isCodexJSONContainer(value any) bool {
+	switch value.(type) {
+	case map[string]any, []any:
+		return true
+	default:
+		return false
+	}
 }
 
 func inheritCodexErrorFields(parsed types.OpenAIError, parent map[string]any) types.OpenAIError {

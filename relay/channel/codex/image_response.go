@@ -2,12 +2,16 @@ package codex
 
 import (
 	"bufio"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -27,6 +31,9 @@ type codexImageStreamEvent struct {
 	Item               *dto.ResponsesOutput         `json:"item,omitempty"`
 	Error              any                          `json:"error,omitempty"`
 	PartialImageBase64 string                       `json:"partial_image_b64,omitempty"`
+	PartialImageIndex  *int                         `json:"partial_image_index,omitempty"`
+	ItemID             string                       `json:"item_id,omitempty"`
+	OutputIndex        *int                         `json:"output_index,omitempty"`
 	OutputFormat       string                       `json:"output_format,omitempty"`
 	Background         string                       `json:"background,omitempty"`
 	Quality            string                       `json:"quality,omitempty"`
@@ -35,11 +42,23 @@ type codexImageStreamEvent struct {
 }
 
 type codexImageAccumulator struct {
-	outputs  []dto.ResponsesOutput
-	priority int
-	retained int64
-	created  int64
-	usage    *dto.Usage
+	completedOutputs []dto.ResponsesOutput
+	candidates       []*codexImageCandidate
+	retained         int64
+	created          int64
+	usage            *dto.Usage
+	metadata         json.RawMessage
+	completed        bool
+	nextOrder        int
+}
+
+type codexImageCandidate struct {
+	itemID            string
+	outputIndex       *int
+	partialImageIndex int
+	state             int
+	order             int
+	output            dto.ResponsesOutput
 }
 
 type codexImageUpstreamError struct {
@@ -104,7 +123,8 @@ func parseCodexImageResponse(c *gin.Context, resp *http.Response) (*dto.ImageRes
 	if err != nil {
 		return nil, err
 	}
-	if len(accumulator.outputs) == 0 {
+	outputs := accumulator.selectedOutputs()
+	if len(outputs) == 0 {
 		return nil, fmt.Errorf("Codex image response contains no image result")
 	}
 
@@ -116,20 +136,25 @@ func parseCodexImageResponse(c *gin.Context, resp *http.Response) (*dto.ImageRes
 		}
 	}
 	imageResponse := &dto.ImageResponse{
-		Created: accumulator.created,
-		Usage:   accumulator.usage,
-		Data:    make([]dto.ImageData, 0, len(accumulator.outputs)),
+		Created:  accumulator.created,
+		Usage:    accumulator.usage,
+		Metadata: append(json.RawMessage(nil), accumulator.metadata...),
+		Data:     make([]dto.ImageData, 0, len(outputs)),
 	}
-	for _, output := range accumulator.outputs {
+	for _, output := range outputs {
 		result := strings.TrimSpace(output.Result)
 		if result == "" {
 			continue
 		}
+		rawBase64, dataURL, err := normalizeCodexImagePayload(result, output.OutputFormat)
+		if err != nil {
+			return nil, err
+		}
 		imageData := dto.ImageData{RevisedPrompt: output.RevisedPrompt}
 		if responseFormat == "url" {
-			imageData.Url = codexImageDataURL(result, output.OutputFormat)
+			imageData.Url = dataURL
 		} else {
-			imageData.B64Json = codexImageBase64(result)
+			imageData.B64Json = rawBase64
 		}
 		imageResponse.Data = append(imageResponse.Data, imageData)
 		imageResponse.Background = firstNonEmpty(imageResponse.Background, output.Background)
@@ -147,28 +172,46 @@ func collectCodexImageSSE(reader io.Reader, limit int64, accumulator *codexImage
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, helper.InitialScannerBufferSize), int(limit))
 
-	var eventData strings.Builder
+	var (
+		eventData    strings.Builder
+		totalRead    int64
+		sawCompleted bool
+	)
 	flush := func() (bool, error) {
 		data := strings.TrimSpace(eventData.String())
 		eventData.Reset()
-		if data == "" || data == "[DONE]" {
+		if data == "" {
+			return false, nil
+		}
+		if data == "[DONE]" {
+			return true, nil
+		}
+		if sawCompleted {
 			return false, nil
 		}
 		var event codexImageStreamEvent
 		if err := common.UnmarshalJsonStr(data, &event); err != nil {
 			return false, fmt.Errorf("decode Codex image SSE event: %w", err)
 		}
-		return applyCodexImageEvent(accumulator, event, limit)
+		completed, err := applyCodexImageEvent(accumulator, event, limit)
+		if completed {
+			sawCompleted = true
+		}
+		return false, err
 	}
 
 	for scanner.Scan() {
 		line := scanner.Text()
+		totalRead += int64(len(line) + 1)
+		if totalRead > limit {
+			return fmt.Errorf("Codex image SSE response exceeds total limit %d bytes", limit)
+		}
 		if line == "" {
-			done, err := flush()
+			terminal, err := flush()
 			if err != nil {
 				return err
 			}
-			if done {
+			if terminal {
 				return nil
 			}
 			continue
@@ -249,35 +292,36 @@ func applyCodexImageEvent(accumulator *codexImageAccumulator, event codexImageSt
 		}
 		accumulator.created = int64(event.Response.CreatedAt)
 		accumulator.usage = normalizeCodexImageUsage(event.Response.Usage)
+		accumulator.metadata = append(accumulator.metadata[:0], event.Response.Metadata...)
 		outputs := imageGenerationOutputs(event.Response.Output)
 		if len(outputs) == 0 {
 			return false, nil
 		}
-		if err := accumulator.replace(outputs, 3, limit); err != nil {
+		if err := accumulator.replaceCompleted(outputs, limit); err != nil {
 			return false, err
 		}
 		return true, nil
 
 	case dto.ResponsesOutputTypeItemDone:
 		if event.Item == nil || event.Item.Type != dto.ResponsesOutputTypeImageGenerationCall ||
-			strings.TrimSpace(event.Item.Result) == "" || accumulator.priority >= 3 {
+			strings.TrimSpace(event.Item.Result) == "" || accumulator.completed {
 			return false, nil
 		}
-		if accumulator.priority < 2 {
-			accumulator.clearOutputs()
-			accumulator.priority = 2
+		itemID := firstNonEmpty(event.Item.ID, event.ItemID)
+		if err := accumulator.setDone(itemID, event.OutputIndex, *event.Item, limit); err != nil {
+			return false, err
 		}
-		return false, accumulator.appendOutput(*event.Item, limit)
+		return false, nil
 
 	case codexPartialImageEvent:
-		if accumulator.priority >= 2 || strings.TrimSpace(event.PartialImageBase64) == "" {
+		if accumulator.completed || strings.TrimSpace(event.PartialImageBase64) == "" {
 			return false, nil
 		}
-		if accumulator.priority < 1 {
-			accumulator.clearOutputs()
-			accumulator.priority = 1
+		partialIndex := 0
+		if event.PartialImageIndex != nil {
+			partialIndex = *event.PartialImageIndex
 		}
-		return false, accumulator.appendOutput(dto.ResponsesOutput{
+		if err := accumulator.setPartial(event.ItemID, event.OutputIndex, partialIndex, dto.ResponsesOutput{
 			Type:          dto.ResponsesOutputTypeImageGenerationCall,
 			Result:        event.PartialImageBase64,
 			RevisedPrompt: event.RevisedPrompt,
@@ -285,7 +329,10 @@ func applyCodexImageEvent(accumulator *codexImageAccumulator, event codexImageSt
 			Background:    event.Background,
 			Quality:       event.Quality,
 			Size:          event.Size,
-		}, limit)
+		}, limit); err != nil {
+			return false, err
+		}
+		return false, nil
 	default:
 		return false, nil
 	}
@@ -333,32 +380,156 @@ func imageGenerationOutputs(outputs []dto.ResponsesOutput) []dto.ResponsesOutput
 	return images
 }
 
-func (a *codexImageAccumulator) replace(outputs []dto.ResponsesOutput, priority int, limit int64) error {
-	a.clearOutputs()
-	a.priority = priority
+func (a *codexImageAccumulator) replaceCompleted(outputs []dto.ResponsesOutput, limit int64) error {
+	var retained int64
 	for _, output := range outputs {
-		if err := a.appendOutput(output, limit); err != nil {
-			a.clearOutputs()
-			return err
+		size := codexImageOutputSize(output)
+		if size > limit-retained {
+			return fmt.Errorf("Codex image response aggregation exceeds %d bytes", limit)
+		}
+		retained += size
+	}
+	a.completedOutputs = append(a.completedOutputs[:0], outputs...)
+	a.candidates = nil
+	a.retained = retained
+	a.completed = true
+	return nil
+}
+
+func (a *codexImageAccumulator) setPartial(
+	itemID string,
+	outputIndex *int,
+	partialImageIndex int,
+	output dto.ResponsesOutput,
+	limit int64,
+) error {
+	candidate := a.findCandidate(itemID, outputIndex)
+	if candidate != nil {
+		if candidate.state >= 2 || partialImageIndex <= candidate.partialImageIndex {
+			return nil
+		}
+		return a.updateCandidate(candidate, partialImageIndex, 1, output, limit)
+	}
+	candidate = a.newCandidate(itemID, outputIndex)
+	if err := a.updateCandidate(candidate, partialImageIndex, 1, output, limit); err != nil {
+		return err
+	}
+	a.candidates = append(a.candidates, candidate)
+	return nil
+}
+
+func (a *codexImageAccumulator) setDone(
+	itemID string,
+	outputIndex *int,
+	output dto.ResponsesOutput,
+	limit int64,
+) error {
+	candidate := a.findCandidate(itemID, outputIndex)
+	if candidate != nil {
+		if candidate.state >= 2 {
+			return nil
+		}
+		return a.updateCandidate(candidate, candidate.partialImageIndex, 2, output, limit)
+	}
+	candidate = a.newCandidate(itemID, outputIndex)
+	if err := a.updateCandidate(candidate, 0, 2, output, limit); err != nil {
+		return err
+	}
+	a.candidates = append(a.candidates, candidate)
+	return nil
+}
+
+func (a *codexImageAccumulator) newCandidate(itemID string, outputIndex *int) *codexImageCandidate {
+	candidate := &codexImageCandidate{
+		itemID: itemID,
+		order:  a.nextOrder,
+	}
+	a.nextOrder++
+	if outputIndex != nil {
+		index := *outputIndex
+		candidate.outputIndex = &index
+	}
+	return candidate
+}
+
+func (a *codexImageAccumulator) findCandidate(itemID string, outputIndex *int) *codexImageCandidate {
+	for _, candidate := range a.candidates {
+		if itemID != "" && candidate.itemID == itemID {
+			candidate.bindIdentity(itemID, outputIndex)
+			return candidate
+		}
+		if outputIndex != nil && candidate.outputIndex != nil && *candidate.outputIndex == *outputIndex {
+			candidate.bindIdentity(itemID, outputIndex)
+			return candidate
+		}
+		if itemID == "" && outputIndex == nil && candidate.itemID == "" && candidate.outputIndex == nil {
+			return candidate
 		}
 	}
 	return nil
 }
 
-func (a *codexImageAccumulator) appendOutput(output dto.ResponsesOutput, limit int64) error {
-	size := int64(len(output.Result) + len(output.RevisedPrompt) + len(output.OutputFormat) +
-		len(output.Background) + len(output.Quality) + len(output.Size))
-	if size > limit-a.retained {
+func (c *codexImageCandidate) bindIdentity(itemID string, outputIndex *int) {
+	if c.itemID == "" {
+		c.itemID = itemID
+	}
+	if c.outputIndex == nil && outputIndex != nil {
+		index := *outputIndex
+		c.outputIndex = &index
+	}
+}
+
+func (a *codexImageAccumulator) updateCandidate(
+	candidate *codexImageCandidate,
+	partialImageIndex int,
+	state int,
+	output dto.ResponsesOutput,
+	limit int64,
+) error {
+	oldSize := codexImageOutputSize(candidate.output)
+	newSize := codexImageOutputSize(output)
+	retainedWithoutOld := a.retained - oldSize
+	if newSize > limit-retainedWithoutOld {
 		return fmt.Errorf("Codex image response aggregation exceeds %d bytes", limit)
 	}
-	a.outputs = append(a.outputs, output)
-	a.retained += size
+	candidate.partialImageIndex = partialImageIndex
+	candidate.state = state
+	candidate.output = output
+	a.retained = retainedWithoutOld + newSize
 	return nil
 }
 
-func (a *codexImageAccumulator) clearOutputs() {
-	a.outputs = nil
-	a.retained = 0
+func (a *codexImageAccumulator) selectedOutputs() []dto.ResponsesOutput {
+	if a.completed {
+		return append([]dto.ResponsesOutput(nil), a.completedOutputs...)
+	}
+	candidates := append([]*codexImageCandidate(nil), a.candidates...)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		left, right := candidates[i], candidates[j]
+		switch {
+		case left.outputIndex != nil && right.outputIndex != nil:
+			if *left.outputIndex != *right.outputIndex {
+				return *left.outputIndex < *right.outputIndex
+			}
+		case left.outputIndex != nil:
+			return true
+		case right.outputIndex != nil:
+			return false
+		}
+		return left.order < right.order
+	})
+	outputs := make([]dto.ResponsesOutput, 0, len(candidates))
+	for _, candidate := range candidates {
+		if strings.TrimSpace(candidate.output.Result) != "" {
+			outputs = append(outputs, candidate.output)
+		}
+	}
+	return outputs
+}
+
+func codexImageOutputSize(output dto.ResponsesOutput) int64 {
+	return int64(len(output.Result) + len(output.RevisedPrompt) + len(output.OutputFormat) +
+		len(output.Background) + len(output.Quality) + len(output.Size))
 }
 
 func normalizeCodexImageUsage(source *dto.Usage) *dto.Usage {
@@ -422,23 +593,54 @@ func codexImageResponseLimit() int64 {
 	return helper.DefaultMaxScannerBufferSize
 }
 
-func codexImageBase64(result string) string {
+func normalizeCodexImagePayload(result, outputFormat string) (string, string, error) {
 	result = strings.TrimSpace(result)
+	if result == "" {
+		return "", "", fmt.Errorf("invalid Codex image result: empty payload")
+	}
 	if !strings.HasPrefix(strings.ToLower(result), "data:") {
-		return result
+		if err := validateCodexImageBase64(result); err != nil {
+			return "", "", fmt.Errorf("invalid Codex image result: %w", err)
+		}
+		return result, "data:" + codexImageMIMEType(outputFormat) + ";base64," + result, nil
 	}
-	if comma := strings.IndexByte(result, ','); comma >= 0 {
-		return result[comma+1:]
+
+	comma := strings.IndexByte(result, ',')
+	if comma < 0 {
+		return "", "", fmt.Errorf("invalid Codex image result: data URL is missing comma separator")
 	}
-	return result
+	header := result[len("data:"):comma]
+	payload := result[comma+1:]
+	parts := strings.Split(header, ";")
+	if len(parts) != 2 || !strings.EqualFold(strings.TrimSpace(parts[1]), "base64") {
+		return "", "", fmt.Errorf("invalid Codex image result: data URL must use ;base64 encoding")
+	}
+	mediaType, _, err := mime.ParseMediaType(strings.TrimSpace(parts[0]))
+	if err != nil || !strings.HasPrefix(strings.ToLower(mediaType), "image/") ||
+		len(mediaType) <= len("image/") {
+		return "", "", fmt.Errorf("invalid Codex image result: data URL media type must be image/*")
+	}
+	if err := validateCodexImageBase64(payload); err != nil {
+		return "", "", fmt.Errorf("invalid Codex image result: %w", err)
+	}
+	mediaType = strings.ToLower(mediaType)
+	return payload, "data:" + mediaType + ";base64," + payload, nil
 }
 
-func codexImageDataURL(result, outputFormat string) string {
-	result = strings.TrimSpace(result)
-	if strings.HasPrefix(strings.ToLower(result), "data:") {
-		return result
+func validateCodexImageBase64(payload string) error {
+	if payload == "" {
+		return fmt.Errorf("base64 payload is empty")
 	}
-	return "data:" + codexImageMIMEType(outputFormat) + ";base64," + result
+	if strings.IndexFunc(payload, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("base64 payload contains whitespace")
+	}
+	if _, err := base64.StdEncoding.DecodeString(payload); err == nil {
+		return nil
+	}
+	if _, err := base64.RawStdEncoding.DecodeString(payload); err == nil {
+		return nil
+	}
+	return fmt.Errorf("base64 payload is malformed")
 }
 
 func codexImageMIMEType(outputFormat string) string {
