@@ -50,12 +50,12 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 		form *multipart.Form
 	)
 	if info.RelayMode == relayconstant.RelayModeImagesEdits {
-		images, mask, parsedForm, err := collectImageEditInputs(c, request)
+		images, mask, parsedForm, ownsForm, err := collectImageEditInputs(c, request)
 		if err != nil {
 			return dto.OpenAIResponsesRequest{}, err
 		}
 		form = parsedForm
-		if form != nil {
+		if ownsForm && form != nil {
 			defer form.RemoveAll()
 		}
 		if len(images) == 0 {
@@ -126,54 +126,61 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 	}, nil
 }
 
-func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string, string, *multipart.Form, error) {
+func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string, string, *multipart.Form, bool, error) {
 	if c != nil && c.Request != nil && strings.HasPrefix(strings.ToLower(c.Request.Header.Get("Content-Type")), "multipart/form-data") {
 		form := c.Request.MultipartForm
+		ownsForm := false
 		if form == nil {
 			var err error
 			form, err = common.ParseMultipartFormReusable(c)
 			if err != nil {
-				return nil, "", nil, fmt.Errorf("parse multipart image edit form: %w", err)
+				return nil, "", nil, false, fmt.Errorf("parse multipart image edit form: %w", err)
+			}
+			ownsForm = true
+		}
+		cleanupOwnedForm := func() {
+			if ownsForm {
+				_ = form.RemoveAll()
 			}
 		}
 		files, err := collectMultipartImageFiles(form)
 		if err != nil {
-			_ = form.RemoveAll()
-			return nil, "", nil, err
+			cleanupOwnedForm()
+			return nil, "", nil, false, err
 		}
 		totalLimit := maxImageEditTotalBytes()
 		images, totalSize, err := multipartFilesToDataURLsWithLimits(files, "image", maxImageEditFileBytes, totalLimit)
 		if err != nil {
-			_ = form.RemoveAll()
-			return nil, "", nil, err
+			cleanupOwnedForm()
+			return nil, "", nil, false, err
 		}
 		var mask string
 		if files := form.File["mask"]; len(files) > 0 {
 			if len(files) > 1 {
-				_ = form.RemoveAll()
-				return nil, "", nil, fmt.Errorf("only one mask file is allowed")
+				cleanupOwnedForm()
+				return nil, "", nil, false, fmt.Errorf("only one mask file is allowed")
 			}
 			if files[0].Size > totalLimit-totalSize {
-				_ = form.RemoveAll()
-				return nil, "", nil, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
+				cleanupOwnedForm()
+				return nil, "", nil, false, aggregateImageEditLimitError(totalLimit)
 			}
 			var maskSize int64
 			mask, maskSize, err = multipartFileToDataURLWithLimit("mask", files[0], minImageEditLimit(maxImageEditFileBytes, totalLimit-totalSize))
 			if err != nil {
-				_ = form.RemoveAll()
-				return nil, "", nil, err
+				cleanupOwnedForm()
+				return nil, "", nil, false, err
 			}
 			if maskSize > totalLimit-totalSize {
-				_ = form.RemoveAll()
-				return nil, "", nil, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
+				cleanupOwnedForm()
+				return nil, "", nil, false, aggregateImageEditLimitError(totalLimit)
 			}
 		}
-		return images, mask, form, nil
+		return images, mask, form, ownsForm, nil
 	}
 
 	image, err := parseImageReference(request.Image, "image")
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, false, err
 	}
 	images := make([]string, 0, 1)
 	if image != "" {
@@ -181,14 +188,14 @@ func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string,
 	}
 	moreImages, err := parseImageReferences(request.Images, "images")
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, false, err
 	}
 	images = append(images, moreImages...)
 	mask, err := parseImageReference(request.Mask, "mask")
 	if err != nil {
-		return nil, "", nil, err
+		return nil, "", nil, false, err
 	}
-	return images, mask, nil, nil
+	return images, mask, nil, false, nil
 }
 
 func collectMultipartImageFiles(form *multipart.Form) ([]*multipart.FileHeader, error) {
@@ -204,7 +211,11 @@ func collectMultipartImageFiles(form *multipart.Form) ([]*multipart.FileHeader, 
 	indexedFields := make([]indexedField, 0)
 	seenIndexes := make(map[uint64]string)
 	for field := range form.File {
-		if index, ok := indexedImageFieldIndex(field); ok {
+		index, ok, err := indexedImageFieldIndex(field)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
 			if existing, exists := seenIndexes[index]; exists {
 				return nil, fmt.Errorf("duplicate image index %d in %q and %q", index, existing, field)
 			}
@@ -219,24 +230,24 @@ func collectMultipartImageFiles(form *multipart.Form) ([]*multipart.FileHeader, 
 	return files, nil
 }
 
-func indexedImageFieldIndex(field string) (uint64, bool) {
+func indexedImageFieldIndex(field string) (uint64, bool, error) {
 	if !strings.HasPrefix(field, "image[") || !strings.HasSuffix(field, "]") {
-		return 0, false
+		return 0, false, nil
 	}
 	index := field[len("image[") : len(field)-1]
 	if index == "" {
-		return 0, false
+		return 0, false, nil
 	}
 	for _, char := range index {
 		if char < '0' || char > '9' {
-			return 0, false
+			return 0, false, nil
 		}
 	}
 	parsed, err := strconv.ParseUint(index, 10, 64)
 	if err != nil {
-		return 0, false
+		return 0, false, fmt.Errorf("image index %q is out of range", index)
 	}
-	return parsed, true
+	return parsed, true, nil
 }
 
 func multipartFilesToDataURLsWithLimits(files []*multipart.FileHeader, field string, fileLimit, totalLimit int64) ([]string, int64, error) {
@@ -245,14 +256,14 @@ func multipartFilesToDataURLsWithLimits(files []*multipart.FileHeader, field str
 	for _, file := range files {
 		remainingLimit := totalLimit - totalSize
 		if file != nil && file.Size > remainingLimit {
-			return nil, 0, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
+			return nil, 0, aggregateImageEditLimitError(totalLimit)
 		}
 		url, size, err := multipartFileToDataURLWithLimit(field, file, minImageEditLimit(fileLimit, remainingLimit))
 		if err != nil {
 			return nil, 0, err
 		}
 		if size > totalLimit-totalSize {
-			return nil, 0, fmt.Errorf("total image edit upload size exceeds %d MiB", totalLimit>>20)
+			return nil, 0, aggregateImageEditLimitError(totalLimit)
 		}
 		urls = append(urls, url)
 		totalSize += size
@@ -288,20 +299,36 @@ func multipartFileToDataURLWithLimit(field string, header *multipart.FileHeader,
 
 func imageDataURLFromReader(field, filename string, reader io.Reader, limit int64) (string, int64, error) {
 	if limit < 0 {
-		return "", 0, fmt.Errorf("%s file %q exceeds the maximum 50 MiB size", field, filename)
+		return "", 0, perFileImageEditLimitError(field, filename, limit)
 	}
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if err != nil {
 		return "", 0, fmt.Errorf("read %s file %q: %w", field, filename, err)
 	}
 	if int64(len(data)) > limit {
-		return "", 0, fmt.Errorf("%s file %q exceeds the maximum 50 MiB size", field, filename)
+		return "", 0, perFileImageEditLimitError(field, filename, limit)
 	}
 	contentType := http.DetectContentType(data)
 	if !strings.HasPrefix(contentType, "image/") {
 		return "", 0, fmt.Errorf("%s file %q is not an image (detected %s)", field, filename, contentType)
 	}
 	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), int64(len(data)), nil
+}
+
+func perFileImageEditLimitError(field, filename string, limit int64) error {
+	return fmt.Errorf("%s file %q exceeds per-file limit %s", field, filename, formatImageEditLimit(limit))
+}
+
+func aggregateImageEditLimitError(limit int64) error {
+	return fmt.Errorf("total image edit upload size exceeds aggregate limit %s", formatImageEditLimit(limit))
+}
+
+func formatImageEditLimit(limit int64) string {
+	const mib = int64(1 << 20)
+	if limit >= 0 && limit%mib == 0 {
+		return fmt.Sprintf("%d MiB", limit/mib)
+	}
+	return fmt.Sprintf("%d bytes", limit)
 }
 
 func maxImageEditTotalBytes() int64 {

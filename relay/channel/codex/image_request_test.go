@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -512,10 +514,20 @@ func TestCollectMultipartImageFilesRejectsDuplicateNormalizedIndexes(t *testing.
 	}
 }
 
+func TestBuildCodexImageEditRequestRejectsOutOfRangeImageIndex(t *testing.T) {
+	c := multipartEditContext(t, nil, []multipartEditFile{{
+		field: "image[18446744073709551616]", name: "too-large-index.png", contentType: "image/png", data: pngBytes("source"),
+	}})
+	_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}, dto.ImageRequest{Prompt: "edit"})
+	if err == nil || !strings.Contains(err.Error(), "image index") || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("error = %v, want explicit out-of-range image index error", err)
+	}
+}
+
 func TestMultipartImageDataURLLimits(t *testing.T) {
 	t.Run("rejects a file over its limit", func(t *testing.T) {
 		_, _, err := imageDataURLFromReader("image", "large.png", bytes.NewReader(pngBytes("too-large")), int64(len(minimalPNG)))
-		if err == nil || !strings.Contains(err.Error(), "large.png") || !strings.Contains(err.Error(), "50 MiB") {
+		if err == nil || !strings.Contains(err.Error(), "large.png") || !strings.Contains(err.Error(), "per-file limit 8 bytes") {
 			t.Fatalf("error = %v, want per-file limit error", err)
 		}
 	})
@@ -535,10 +547,45 @@ func TestMultipartImageDataURLLimits(t *testing.T) {
 			t.Fatalf("collectMultipartImageFiles() error = %v", err)
 		}
 		_, _, err = multipartFilesToDataURLsWithLimits(files, "image", 1024, int64(len(pngBytes("first"))))
-		if err == nil || !strings.Contains(err.Error(), "total image edit upload size") {
+		if err == nil || !strings.Contains(err.Error(), "aggregate limit 13 bytes") {
 			t.Fatalf("error = %v, want cumulative limit error", err)
 		}
 	})
+}
+
+func TestBuildCodexImageEditRequestPreservesBorrowedMultipartFilesForRetry(t *testing.T) {
+	previousMemoryLimit := constant.MaxFileDownloadMB
+	constant.MaxFileDownloadMB = 1
+	t.Cleanup(func() { constant.MaxFileDownloadMB = previousMemoryLimit })
+
+	data := append(pngBytes("source"), bytes.Repeat([]byte{0}, 1<<20)...)
+	c := multipartEditContext(t, nil, []multipartEditFile{{
+		field: "image", name: "disk-backed.png", contentType: "image/png", data: data,
+	}})
+	form, err := common.ParseMultipartFormReusable(c)
+	if err != nil {
+		t.Fatalf("ParseMultipartFormReusable() error = %v", err)
+	}
+	defer form.RemoveAll()
+	c.Request.MultipartForm = form
+	file, err := form.File["image"][0].Open()
+	if err != nil {
+		t.Fatalf("open parsed image: %v", err)
+	}
+	if _, ok := file.(*os.File); !ok {
+		_ = file.Close()
+		t.Fatalf("parsed image file = %T, want disk-backed *os.File", file)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close parsed image: %v", err)
+	}
+
+	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesEdits}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := buildCodexImageResponsesRequest(c, info, dto.ImageRequest{Prompt: "edit"}); err != nil {
+			t.Fatalf("conversion attempt %d error = %v, want reusable borrowed multipart form", attempt, err)
+		}
+	}
 }
 
 func TestBuildCodexImageEditRequestMultipartRejectsMultipleMasks(t *testing.T) {
