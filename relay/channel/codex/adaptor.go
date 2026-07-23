@@ -146,7 +146,7 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 		info.RelayMode != relayconstant.RelayModeResponsesCompact &&
 		info.RelayMode != relayconstant.RelayModeImagesGenerations &&
 		info.RelayMode != relayconstant.RelayModeImagesEdits {
-		return "", errors.New("codex channel: only /v1/responses and /v1/responses/compact are supported")
+		return "", errors.New("codex channel: only /v1/responses, /v1/responses/compact, /v1/images/generations, and /v1/images/edits are supported")
 	}
 	path := "/backend-api/codex/responses"
 	if info.RelayMode == relayconstant.RelayModeResponsesCompact {

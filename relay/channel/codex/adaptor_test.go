@@ -221,6 +221,9 @@ func TestCodexAdaptorImageModesDoNotEnableOtherEndpoints(t *testing.T) {
 	}
 	if _, err := adaptor.GetRequestURL(info); err == nil {
 		t.Fatal("GetRequestURL() for chat mode returned nil error")
+	} else if !strings.Contains(err.Error(), "/v1/images/generations") ||
+		!strings.Contains(err.Error(), "/v1/images/edits") {
+		t.Fatalf("GetRequestURL() error = %q, want supported image endpoints", err)
 	}
 }
 
@@ -229,19 +232,23 @@ func TestCodexAdaptorImageRoutingKeepsResponsesRoutes(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		mode int
+		base string
 		path string
 	}{
-		{name: "responses", mode: relayconstant.RelayModeResponses, path: "/backend-api/codex/responses"},
-		{name: "compact", mode: relayconstant.RelayModeResponsesCompact, path: "/backend-api/codex/responses/compact"},
+		{name: "responses root", mode: relayconstant.RelayModeResponses, base: "https://chatgpt.example", path: "/backend-api/codex/responses"},
+		{name: "compact path", mode: relayconstant.RelayModeResponsesCompact, base: "https://chatgpt.example/base/", path: "/backend-api/codex/responses/compact"},
+		{name: "generation root slash", mode: relayconstant.RelayModeImagesGenerations, base: "https://chatgpt.example/", path: "/backend-api/codex/responses"},
+		{name: "edit path multiple slashes", mode: relayconstant.RelayModeImagesEdits, base: "https://chatgpt.example/base///", path: "/backend-api/codex/responses"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			info := codexImageTestRelayInfo(test.mode, "https://chatgpt.example/base/")
+			info := codexImageTestRelayInfo(test.mode, test.base)
 			got, err := adaptor.GetRequestURL(info)
 			if err != nil {
 				t.Fatalf("GetRequestURL() error = %v", err)
 			}
-			if got != "https://chatgpt.example/base"+test.path {
-				t.Fatalf("GetRequestURL() = %q, want %q", got, "https://chatgpt.example/base"+test.path)
+			want := strings.TrimRight(test.base, "/") + test.path
+			if got != want {
+				t.Fatalf("GetRequestURL() = %q, want %q", got, want)
 			}
 		})
 	}
