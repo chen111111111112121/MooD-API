@@ -5,6 +5,12 @@ import (
 	"github.com/samber/lo"
 )
 
+const (
+	CodexImageModel        = "gpt-image-2"
+	defaultImagesMainModel = "gpt-5.4-mini"
+	imageGenerationTool    = "image_generation"
+)
+
 var baseModelList = []string{
 	"gpt-5", "gpt-5-codex", "gpt-5-codex-mini",
 	"gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini",
@@ -12,7 +18,7 @@ var baseModelList = []string{
 	"gpt-5.4",
 }
 
-var ModelList = withCompactModelSuffix(baseModelList)
+var ModelList = lo.Uniq(append(withCompactModelSuffix(baseModelList), CodexImageModel))
 
 const ChannelName = "codex"
 
