@@ -2,6 +2,7 @@ package codex
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -41,6 +42,15 @@ type codexImageAccumulator struct {
 	usage    *dto.Usage
 }
 
+type codexImageUpstreamError struct {
+	openAIError types.OpenAIError
+	statusCode  int
+}
+
+func (e *codexImageUpstreamError) Error() string {
+	return e.openAIError.Message
+}
+
 func CodexImageHandler(c *gin.Context, resp *http.Response, _ *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	if resp == nil || resp.Body == nil {
 		return nil, types.NewOpenAIError(
@@ -53,6 +63,10 @@ func CodexImageHandler(c *gin.Context, resp *http.Response, _ *relaycommon.Relay
 
 	imageResponse, err := parseCodexImageResponse(c, resp)
 	if err != nil {
+		var upstreamError *codexImageUpstreamError
+		if errors.As(err, &upstreamError) {
+			return nil, types.WithOpenAIError(upstreamError.openAIError, upstreamError.statusCode)
+		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusBadGateway)
 	}
 	responseBody, err := common.Marshal(imageResponse)
@@ -191,8 +205,7 @@ func collectCodexImageJSON(reader io.Reader, limit int64, accumulator *codexImag
 	if err = common.Unmarshal(body, &event); err != nil {
 		return fmt.Errorf("decode Codex image JSON response: %w", err)
 	}
-	if event.Type == "response.completed" || event.Type == dto.ResponsesOutputTypeItemDone ||
-		event.Type == codexPartialImageEvent {
+	if isCodexImageEventType(event.Type) {
 		if _, err = applyCodexImageEvent(accumulator, event, limit); err != nil {
 			return err
 		}
@@ -208,6 +221,20 @@ func collectCodexImageJSON(reader io.Reader, limit int64, accumulator *codexImag
 	return err
 }
 
+func isCodexImageEventType(eventType string) bool {
+	switch eventType {
+	case "response.completed",
+		dto.ResponsesOutputTypeItemDone,
+		codexPartialImageEvent,
+		"response.failed",
+		"response.error",
+		"error":
+		return true
+	default:
+		return false
+	}
+}
+
 func applyCodexImageEvent(accumulator *codexImageAccumulator, event codexImageStreamEvent, limit int64) (bool, error) {
 	switch event.Type {
 	case "response.error", "response.failed", "error":
@@ -218,7 +245,7 @@ func applyCodexImageEvent(accumulator *codexImageAccumulator, event codexImageSt
 			return false, nil
 		}
 		if upstreamError := event.Response.GetOpenAIError(); upstreamError != nil && upstreamError.Message != "" {
-			return false, fmt.Errorf("Codex image generation failed: %s", upstreamError.Message)
+			return false, newCodexImageUpstreamError(*upstreamError, event.Type)
 		}
 		accumulator.created = int64(event.Response.CreatedAt)
 		accumulator.usage = normalizeCodexImageUsage(event.Response.Usage)
@@ -266,14 +293,34 @@ func applyCodexImageEvent(accumulator *codexImageAccumulator, event codexImageSt
 
 func codexImageStreamFailure(event codexImageStreamEvent) error {
 	if upstreamError := dto.GetOpenAIError(event.Error); upstreamError != nil && upstreamError.Message != "" {
-		return fmt.Errorf("Codex image generation failed: %s", upstreamError.Message)
+		return newCodexImageUpstreamError(*upstreamError, event.Type)
 	}
 	if event.Response != nil {
 		if upstreamError := event.Response.GetOpenAIError(); upstreamError != nil && upstreamError.Message != "" {
-			return fmt.Errorf("Codex image generation failed: %s", upstreamError.Message)
+			return newCodexImageUpstreamError(*upstreamError, event.Type)
 		}
 	}
-	return fmt.Errorf("Codex image generation failed with event type %q", event.Type)
+	return newCodexImageUpstreamError(types.OpenAIError{
+		Message: fmt.Sprintf("Codex image generation failed with event type %q", event.Type),
+		Type:    "upstream_error",
+		Code:    event.Type,
+	}, event.Type)
+}
+
+func newCodexImageUpstreamError(openAIError types.OpenAIError, eventType string) error {
+	if openAIError.Message == "" {
+		openAIError.Message = fmt.Sprintf("Codex image generation failed with event type %q", eventType)
+	}
+	if openAIError.Type == "" {
+		openAIError.Type = "upstream_error"
+	}
+	if openAIError.Code == nil || openAIError.Code == "" {
+		openAIError.Code = eventType
+	}
+	return &codexImageUpstreamError{
+		openAIError: openAIError,
+		statusCode:  http.StatusBadGateway,
+	}
 }
 
 func imageGenerationOutputs(outputs []dto.ResponsesOutput) []dto.ResponsesOutput {

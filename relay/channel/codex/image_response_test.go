@@ -249,6 +249,60 @@ func TestParseCodexImageResponseRejectsMissingOrMalformedResults(t *testing.T) {
 	}
 }
 
+func TestCodexImageHandlerPreservesJSONFailureEvent(t *testing.T) {
+	tests := []struct {
+		name      string
+		eventType string
+		body      string
+	}{
+		{
+			name:      "response failed",
+			eventType: "response.failed",
+			body:      `{"type":"response.failed","response":{"error":{"message":"generation failed","type":"image_generation_error","code":"generation_failed"}}}`,
+		},
+		{
+			name:      "response error",
+			eventType: "response.error",
+			body:      `{"type":"response.error","error":{"message":"generation failed","type":"image_generation_error","code":"generation_failed"}}`,
+		},
+		{
+			name:      "error",
+			eventType: "error",
+			body:      `{"type":"error","error":{"message":"generation failed","type":"image_generation_error","code":"generation_failed"}}`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Set(contextKeyCodexImageResponseFormat, "b64_json")
+
+			_, apiErr := CodexImageHandler(
+				c,
+				codexImageHTTPResponse("application/json", test.body),
+				&relaycommon.RelayInfo{},
+			)
+			if apiErr == nil {
+				t.Fatalf("CodexImageHandler() error = nil for %s", test.eventType)
+			}
+			if apiErr.StatusCode != http.StatusBadGateway {
+				t.Fatalf("StatusCode = %d, want %d", apiErr.StatusCode, http.StatusBadGateway)
+			}
+			openAIError := apiErr.ToOpenAIError()
+			if openAIError.Message != "generation failed" {
+				t.Fatalf("message = %q, want generation failed", openAIError.Message)
+			}
+			if openAIError.Type != "image_generation_error" {
+				t.Fatalf("type = %q, want image_generation_error", openAIError.Type)
+			}
+			if got := stringCode(openAIError.Code); got != "generation_failed" {
+				t.Fatalf("code = %q, want generation_failed", got)
+			}
+		})
+	}
+}
+
 func TestReadBoundedCodexResponseRejectsOverflow(t *testing.T) {
 	data, err := readBoundedCodexResponse(strings.NewReader("123456"), 5)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
