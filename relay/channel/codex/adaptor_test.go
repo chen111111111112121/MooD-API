@@ -266,7 +266,8 @@ func TestCodexResponsesImageShortcut(t *testing.T) {
 	}
 
 	t.Run("converts direct image model string input", func(t *testing.T) {
-		converted, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), responsesInfo(relayconstant.RelayModeResponses), dto.OpenAIResponsesRequest{
+		info := responsesInfo(relayconstant.RelayModeResponses)
+		converted, err := adaptor.ConvertOpenAIResponsesRequest(newContext(), info, dto.OpenAIResponsesRequest{
 			Model: CodexImageModel,
 			Input: json.RawMessage(`"draw a red fox"`),
 		})
@@ -295,6 +296,9 @@ func TestCodexResponsesImageShortcut(t *testing.T) {
 		}
 		if !gjson.GetBytes(payload, "stream").Bool() || gjson.GetBytes(payload, "store").Bool() {
 			t.Fatalf("stream/store = %s, want stream=true and store=false", payload)
+		}
+		if !info.IsStream {
+			t.Fatal("RelayInfo.IsStream = false, want true for forced Codex image stream")
 		}
 	})
 

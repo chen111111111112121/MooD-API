@@ -55,6 +55,12 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	isCompact := info != nil && info.RelayMode == relayconstant.RelayModeResponsesCompact
 	if converted, matched, err := buildCodexResponsesImageShortcutRequest(request, isCompact); matched || err != nil {
+		// The Codex image tool always returns an SSE response. Keep the relay
+		// handler aligned with the converted upstream request, even when the
+		// client omitted stream=true on its shortcut request.
+		if matched && err == nil && info != nil {
+			info.IsStream = true
+		}
 		return converted, err
 	}
 
