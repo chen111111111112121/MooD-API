@@ -243,8 +243,11 @@ func multipartFileToDataURL(field string, header *multipart.FileHeader) (string,
 
 func parseImageReference(raw json.RawMessage, field string) (string, error) {
 	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+	if len(raw) == 0 {
 		return "", nil
+	}
+	if bytes.Equal(raw, []byte("null")) {
+		return "", fmt.Errorf("%s must not be null", field)
 	}
 
 	var value string
@@ -265,8 +268,11 @@ func parseImageReference(raw json.RawMessage, field string) (string, error) {
 
 func parseImageReferences(raw json.RawMessage, field string) ([]string, error) {
 	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+	if len(raw) == 0 {
 		return nil, nil
+	}
+	if bytes.Equal(raw, []byte("null")) {
+		return nil, fmt.Errorf("%s must not be null", field)
 	}
 	var items []json.RawMessage
 	if err := common.Unmarshal(raw, &items); err != nil {

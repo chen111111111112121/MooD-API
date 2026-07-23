@@ -376,6 +376,45 @@ func TestBuildCodexImageEditRequestRejectsInvalidJSONInputs(t *testing.T) {
 	}
 }
 
+func TestBuildCodexImageEditRequestRejectsNullJSONInputs(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		field     string
+		image     json.RawMessage
+		images    json.RawMessage
+		mask      json.RawMessage
+		wantError string
+	}{
+		{name: "image", field: "image", image: json.RawMessage(`null`), wantError: "image must not be null"},
+		{name: "images field", field: "images", images: json.RawMessage(`null`), wantError: "images must not be null"},
+		{name: "images item", field: "images", images: json.RawMessage(`[null, "data:image/png;base64,AAAA"]`), wantError: "images[0] must not be null"},
+		{name: "mask", field: "mask", mask: json.RawMessage(`null`), wantError: "mask must not be null"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeImagesEdits,
+			}, dto.ImageRequest{
+				Prompt: "edit",
+				Image:  firstRawMessage(test.image, json.RawMessage(`"https://example.test/source.png"`)),
+				Images: test.images,
+				Mask:   test.mask,
+			})
+			if err == nil || !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("error = %v, want field-specific %q error", err, test.wantError)
+			}
+		})
+	}
+}
+
+func firstRawMessage(values ...json.RawMessage) json.RawMessage {
+	for _, value := range values {
+		if len(value) != 0 {
+			return value
+		}
+	}
+	return nil
+}
+
 func TestBuildCodexImageEditRequestRejectsMissingImage(t *testing.T) {
 	_, err := buildCodexImageResponsesRequest(httptestContext(), &relaycommon.RelayInfo{
 		RelayMode: relayconstant.RelayModeImagesEdits,
