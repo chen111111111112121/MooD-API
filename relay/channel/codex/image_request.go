@@ -21,6 +21,7 @@ import (
 )
 
 const contextKeyCodexImageResponseFormat = "codex_image_response_format"
+const contextKeyCodexResponsesImageShortcut = "codex_responses_image_shortcut"
 
 const maxImageEditFileBytes int64 = 50 << 20
 
@@ -84,7 +85,7 @@ func buildCodexImageResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo
 }
 
 func buildCodexResponsesImageShortcutRequest(request dto.OpenAIResponsesRequest, isCompact bool) (dto.OpenAIResponsesRequest, bool, error) {
-	if isCompact || strings.TrimSpace(request.Model) != CodexImageModel || hasImageGenerationTool(request.Tools) {
+	if isCompact || (strings.TrimSpace(request.Model) != CodexImageModel && !hasImageGenerationTool(request.Tools)) {
 		return dto.OpenAIResponsesRequest{}, false, nil
 	}
 

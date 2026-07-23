@@ -60,6 +60,7 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 		// client omitted stream=true on its shortcut request.
 		if matched && err == nil && info != nil {
 			info.IsStream = true
+			c.Set(contextKeyCodexResponsesImageShortcut, true)
 		}
 		return converted, err
 	}
@@ -134,6 +135,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	}
 
 	if info.IsStream {
+		if c.GetBool(contextKeyCodexResponsesImageShortcut) {
+			return CodexResponsesImageStreamHandler(c, info, resp)
+		}
 		return openai.OaiResponsesStreamHandler(c, info, resp)
 	}
 	return openai.OaiResponsesHandler(c, info, resp)
