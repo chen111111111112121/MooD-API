@@ -25,6 +25,11 @@ import (
 
 const codexPartialImageEvent = "response.image_generation_call.partial_image"
 
+// A Responses image call can emit up to three partial images, item completion,
+// response completion, and framing/tool events. Keep the whole-stream budget
+// separate from the per-event scanner cap while retaining a finite read bound.
+const codexImageStreamTotalBudgetMultiplier int64 = 8
+
 type codexImageStreamEvent struct {
 	Type               string                       `json:"type"`
 	Response           *dto.OpenAIResponsesResponse `json:"response,omitempty"`
@@ -169,8 +174,29 @@ func parseCodexImageResponse(c *gin.Context, resp *http.Response) (*dto.ImageRes
 }
 
 func collectCodexImageSSE(reader io.Reader, limit int64, accumulator *codexImageAccumulator) error {
+	return collectCodexImageSSEWithLimits(
+		reader,
+		limit,
+		codexImageStreamTotalLimit(limit),
+		accumulator,
+	)
+}
+
+func collectCodexImageSSEWithLimits(
+	reader io.Reader,
+	eventLimit int64,
+	totalLimit int64,
+	accumulator *codexImageAccumulator,
+) error {
+	if eventLimit <= 0 || totalLimit < eventLimit {
+		return fmt.Errorf(
+			"invalid Codex image SSE limits: event=%d total=%d",
+			eventLimit,
+			totalLimit,
+		)
+	}
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, helper.InitialScannerBufferSize), int(limit))
+	scanner.Buffer(make([]byte, helper.InitialScannerBufferSize), int(eventLimit))
 
 	var (
 		eventData    strings.Builder
@@ -193,7 +219,7 @@ func collectCodexImageSSE(reader io.Reader, limit int64, accumulator *codexImage
 		if err := common.UnmarshalJsonStr(data, &event); err != nil {
 			return false, fmt.Errorf("decode Codex image SSE event: %w", err)
 		}
-		completed, err := applyCodexImageEvent(accumulator, event, limit)
+		completed, err := applyCodexImageEvent(accumulator, event, eventLimit)
 		if completed {
 			sawCompleted = true
 		}
@@ -203,8 +229,8 @@ func collectCodexImageSSE(reader io.Reader, limit int64, accumulator *codexImage
 	for scanner.Scan() {
 		line := scanner.Text()
 		totalRead += int64(len(line) + 1)
-		if totalRead > limit {
-			return fmt.Errorf("Codex image SSE response exceeds total limit %d bytes", limit)
+		if totalRead > totalLimit {
+			return fmt.Errorf("Codex image SSE response exceeds total limit %d bytes", totalLimit)
 		}
 		if line == "" {
 			terminal, err := flush()
@@ -224,8 +250,8 @@ func collectCodexImageSSE(reader io.Reader, limit int64, accumulator *codexImage
 		if eventData.Len() > 0 {
 			added++
 		}
-		if int64(eventData.Len()+added) > limit {
-			return fmt.Errorf("Codex image SSE event exceeds %d bytes", limit)
+		if int64(eventData.Len()+added) > eventLimit {
+			return fmt.Errorf("Codex image SSE event exceeds %d bytes", eventLimit)
 		}
 		if eventData.Len() > 0 {
 			eventData.WriteByte('\n')
@@ -237,6 +263,14 @@ func collectCodexImageSSE(reader io.Reader, limit int64, accumulator *codexImage
 	}
 	_, err := flush()
 	return err
+}
+
+func codexImageStreamTotalLimit(eventLimit int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if eventLimit > maxInt64/codexImageStreamTotalBudgetMultiplier {
+		return maxInt64
+	}
+	return eventLimit * codexImageStreamTotalBudgetMultiplier
 }
 
 func collectCodexImageJSON(reader io.Reader, limit int64, accumulator *codexImageAccumulator) error {
@@ -453,17 +487,87 @@ func (a *codexImageAccumulator) newCandidate(itemID string, outputIndex *int) *c
 }
 
 func (a *codexImageAccumulator) findCandidate(itemID string, outputIndex *int) *codexImageCandidate {
+	var (
+		itemCandidate  *codexImageCandidate
+		indexCandidate *codexImageCandidate
+	)
 	for _, candidate := range a.candidates {
 		if itemID != "" && candidate.itemID == itemID {
-			candidate.bindIdentity(itemID, outputIndex)
-			return candidate
+			itemCandidate = candidate
 		}
 		if outputIndex != nil && candidate.outputIndex != nil && *candidate.outputIndex == *outputIndex {
-			candidate.bindIdentity(itemID, outputIndex)
-			return candidate
+			indexCandidate = candidate
 		}
 		if itemID == "" && outputIndex == nil && candidate.itemID == "" && candidate.outputIndex == nil {
 			return candidate
+		}
+	}
+	if itemCandidate != nil && indexCandidate != nil && itemCandidate != indexCandidate {
+		return a.mergeCandidates(itemCandidate, indexCandidate, itemID, outputIndex)
+	}
+	candidate := itemCandidate
+	if candidate == nil {
+		candidate = indexCandidate
+	}
+	if candidate != nil {
+		candidate.bindIdentity(itemID, outputIndex)
+	}
+	return candidate
+}
+
+func (a *codexImageAccumulator) mergeCandidates(
+	left *codexImageCandidate,
+	right *codexImageCandidate,
+	itemID string,
+	outputIndex *int,
+) *codexImageCandidate {
+	selected := preferredCodexImageCandidate(left, right)
+	merged := *selected
+	merged.itemID = firstNonEmpty(itemID, left.itemID, right.itemID)
+	merged.outputIndex = mergedCodexImageOutputIndex(outputIndex, left.outputIndex, right.outputIndex)
+	if right.order < left.order {
+		merged.order = right.order
+	} else {
+		merged.order = left.order
+	}
+
+	a.retained -= codexImageOutputSize(left.output)
+	a.retained -= codexImageOutputSize(right.output)
+	a.retained += codexImageOutputSize(merged.output)
+	*left = merged
+	for index, candidate := range a.candidates {
+		if candidate == right {
+			a.candidates = append(a.candidates[:index], a.candidates[index+1:]...)
+			break
+		}
+	}
+	return left
+}
+
+func preferredCodexImageCandidate(left, right *codexImageCandidate) *codexImageCandidate {
+	if left.state != right.state {
+		if right.state > left.state {
+			return right
+		}
+		return left
+	}
+	if left.state == 1 && left.partialImageIndex != right.partialImageIndex {
+		if right.partialImageIndex > left.partialImageIndex {
+			return right
+		}
+		return left
+	}
+	if right.order < left.order {
+		return right
+	}
+	return left
+}
+
+func mergedCodexImageOutputIndex(indexes ...*int) *int {
+	for _, index := range indexes {
+		if index != nil {
+			value := *index
+			return &value
 		}
 	}
 	return nil
@@ -634,11 +738,12 @@ func validateCodexImageBase64(payload string) error {
 	if strings.IndexFunc(payload, unicode.IsSpace) >= 0 {
 		return fmt.Errorf("base64 payload contains whitespace")
 	}
-	if _, err := base64.StdEncoding.DecodeString(payload); err == nil {
-		return nil
-	}
-	if _, err := base64.RawStdEncoding.DecodeString(payload); err == nil {
-		return nil
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		decoder := base64.NewDecoder(encoding, strings.NewReader(payload))
+		decodedBytes, err := io.Copy(io.Discard, decoder)
+		if err == nil && decodedBytes > 0 {
+			return nil
+		}
 	}
 	return fmt.Errorf("base64 payload is malformed")
 }

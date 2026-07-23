@@ -192,6 +192,61 @@ func TestParseCodexImageResponseCorrelatesItemIDAndOutputIndexAliases(t *testing
 	}
 }
 
+func TestParseCodexImageResponseMergesBridgedIdentityCandidates(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "highest partial wins when bridge joins two partial slots",
+			body: strings.Join([]string{
+				`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","partial_image_index":1,"partial_image_b64":"QQ=="}`,
+				"",
+				`data: {"type":"response.image_generation_call.partial_image","output_index":0,"partial_image_index":2,"partial_image_b64":"Qg=="}`,
+				"",
+				`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":3,"partial_image_b64":"Qw=="}`,
+				"",
+				"data: [DONE]",
+				"",
+			}, "\n"),
+			want: "Qw==",
+		},
+		{
+			name: "done wins when bridge joins done and partial slots",
+			body: strings.Join([]string{
+				`data: {"type":"response.output_item.done","item":{"id":"item-a","type":"image_generation_call","result":"RA=="}}`,
+				"",
+				`data: {"type":"response.image_generation_call.partial_image","output_index":0,"partial_image_index":5,"partial_image_b64":"RQ=="}`,
+				"",
+				`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":6,"partial_image_b64":"Rg=="}`,
+				"",
+				"data: [DONE]",
+				"",
+			}, "\n"),
+			want: "RA==",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			imageResponse, err := parseCodexImageResponse(
+				newCodexImageResponseContext("b64_json"),
+				codexImageHTTPResponse("text/event-stream", test.body),
+			)
+			if err != nil {
+				t.Fatalf("parseCodexImageResponse() error = %v", err)
+			}
+			if len(imageResponse.Data) != 1 {
+				t.Fatalf("len(Data) = %d, want 1 merged candidate", len(imageResponse.Data))
+			}
+			if imageResponse.Data[0].B64Json != test.want {
+				t.Fatalf("B64Json = %q, want %q", imageResponse.Data[0].B64Json, test.want)
+			}
+		})
+	}
+}
+
 func TestParseCodexImageResponseCompletedReplacesPartialAndDoneWithoutDuplicates(t *testing.T) {
 	resp := codexImageHTTPResponse("text/event-stream", strings.Join([]string{
 		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
@@ -471,13 +526,48 @@ func TestCodexImageHandlerConsumesSSETailAndClosesBody(t *testing.T) {
 	}
 }
 
+func TestCollectCodexImageSSEAllowsMultipleEventsBeyondSingleEventLimit(t *testing.T) {
+	body := strings.Join([]string{
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-a","output_index":0,"partial_image_index":0,"partial_image_b64":"QQ=="}`,
+		"",
+		`data: {"type":"response.image_generation_call.partial_image","item_id":"item-b","output_index":1,"partial_image_index":0,"partial_image_b64":"Qg=="}`,
+		"",
+		`data: {"type":"response.output_item.done","item_id":"item-a","output_index":0,"item":{"id":"item-a","type":"image_generation_call","result":"Qw=="}}`,
+		"",
+		`data: {"type":"response.output_item.done","item_id":"item-b","output_index":1,"item":{"id":"item-b","type":"image_generation_call","result":"RA=="}}`,
+		"",
+		"data: [DONE]",
+		"",
+	}, "\n")
+	const eventLimit int64 = 256
+	const totalLimit int64 = 2048
+	if int64(len(body)) <= eventLimit {
+		t.Fatalf("fixture length = %d, want > event limit %d", len(body), eventLimit)
+	}
+	var accumulator codexImageAccumulator
+
+	err := collectCodexImageSSEWithLimits(strings.NewReader(body), eventLimit, totalLimit, &accumulator)
+	if err != nil {
+		t.Fatalf("collectCodexImageSSEWithLimits() error = %v", err)
+	}
+	if got := len(accumulator.selectedOutputs()); got != 2 {
+		t.Fatalf("selected output count = %d, want 2", got)
+	}
+}
+
 func TestCollectCodexImageSSEBoundsTotalTailConsumption(t *testing.T) {
 	completed := `data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"SGk="}]}}` + "\n\n"
 	tail := "data: " + strings.Repeat("x", 80) + "\n\n"
-	limit := int64(len(completed) + 20)
+	const eventLimit int64 = 256
+	totalLimit := int64(len(completed) + 20)
 	var accumulator codexImageAccumulator
 
-	err := collectCodexImageSSE(strings.NewReader(completed+tail+"data: [DONE]\n\n"), limit, &accumulator)
+	err := collectCodexImageSSEWithLimits(
+		strings.NewReader(completed+tail+"data: [DONE]\n\n"),
+		eventLimit,
+		totalLimit,
+		&accumulator,
+	)
 	if err == nil || !strings.Contains(err.Error(), "total") {
 		t.Fatalf("error = %v, want total response limit error", err)
 	}
