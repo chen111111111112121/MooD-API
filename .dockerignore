@@ -1,10 +1,15 @@
 .github
 .git
+.worktrees
+.env
+.env.*
 *.md
 .vscode
 .gitignore
 Makefile
 docs
+data
+logs
 .eslintcache
 .gocache
 /web/node_modules
