@@ -376,8 +376,12 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	tokenQuotaMutationGuard.RLock()
+	defer tokenQuotaMutationGuard.RUnlock()
 	if common.RedisEnabled {
+		tokenQuotaCacheUpdates.Add(1)
 		gopool.Go(func() {
+			defer tokenQuotaCacheUpdates.Done()
 			err := cacheIncrTokenQuota(key, int64(quota))
 			if err != nil {
 				common.SysLog("failed to increase token quota: " + err.Error())
@@ -406,8 +410,12 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
 	}
+	tokenQuotaMutationGuard.RLock()
+	defer tokenQuotaMutationGuard.RUnlock()
 	if common.RedisEnabled {
+		tokenQuotaCacheUpdates.Add(1)
 		gopool.Go(func() {
+			defer tokenQuotaCacheUpdates.Done()
 			err := cacheDecrTokenQuota(key, int64(quota))
 			if err != nil {
 				common.SysLog("failed to decrease token quota: " + err.Error())

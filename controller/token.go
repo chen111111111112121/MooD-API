@@ -94,6 +94,72 @@ func GetTokenKey(c *gin.Context) {
 	})
 }
 
+type resetAllTokenQuotasRequest struct {
+	Password string `json:"password"`
+}
+
+func ResetAllTokenQuotas(c *gin.Context) {
+	var request resetAllTokenQuotasRequest
+	if err := c.ShouldBindJSON(&request); err != nil || request.Password == "" {
+		common.ApiErrorMsg(c, "管理员密码不能为空")
+		return
+	}
+
+	userID := c.GetInt("id")
+	user, err := model.GetUserById(userID, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if user.Password == "" || !common.ValidatePasswordAndHash(request.Password, user.Password) {
+		common.ApiErrorMsg(c, "管理员密码验证失败")
+		return
+	}
+
+	result, err := model.ResetUserTokenQuotas(userID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	model.RecordLog(
+		userID,
+		model.LogTypeSystem,
+		fmt.Sprintf(
+			"管理员重置了当前账号的 API 密钥额度，共 %d 个密钥，恢复额度 %d",
+			result.ResetCount,
+			result.RestoredQuota,
+		),
+	)
+	common.ApiSuccess(c, result)
+}
+
+func ExportTokenUsage(c *gin.Context) {
+	startTime, err := strconv.ParseInt(c.Query("start_time"), 10, 64)
+	if err != nil || startTime < 0 {
+		common.ApiErrorMsg(c, "开始时间无效")
+		return
+	}
+	endTime, err := strconv.ParseInt(c.Query("end_time"), 10, 64)
+	if err != nil || endTime <= startTime {
+		common.ApiErrorMsg(c, "结束时间必须晚于开始时间")
+		return
+	}
+
+	rows, err := model.GetUserTokenUsageSummary(c.GetInt("id"), startTime, endTime)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	common.ApiSuccess(c, gin.H{
+		"start_time":          startTime,
+		"end_time":            endTime,
+		"log_consume_enabled": common.LogConsumeEnabled,
+		"rows":                rows,
+	})
+}
+
 func GetTokenStatus(c *gin.Context) {
 	tokenId := c.GetInt("token_id")
 	userId := c.GetInt("id")

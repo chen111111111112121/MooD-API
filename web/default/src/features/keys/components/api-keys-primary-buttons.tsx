@@ -16,18 +16,43 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Plus } from 'lucide-react'
+import { Add01Icon } from '@hugeicons/core-free-icons'
+import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { useIsAdmin } from '@/hooks/use-admin'
 import { Button } from '@/components/ui/button'
 import { useApiKeys } from './api-keys-provider'
 
 export function ApiKeysPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen } = useApiKeys()
+  const isAdmin = useIsAdmin()
   return (
-    <div className='flex gap-2'>
+    <div className='flex flex-wrap gap-2'>
+      {isAdmin && (
+        <>
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => setOpen('export-usage')}
+          >
+            {t('Export usage')}
+          </Button>
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => setOpen('reset-quota')}
+          >
+            {t('Reset all quotas')}
+          </Button>
+        </>
+      )}
       <Button size='sm' onClick={() => setOpen('create')}>
-        <Plus className='h-4 w-4' />
+        <HugeiconsIcon
+          icon={Add01Icon}
+          strokeWidth={2}
+          data-icon='inline-start'
+        />
         {t('Create API Key')}
       </Button>
     </div>
