@@ -5229,9 +5229,9 @@
     "Zhipu": "智谱",
     "Zhipu V4": "智谱 V4",
     "Zoom": "缩放",
-    "Please enter the administrator password": "????????",
-    "Please select a start date": "???????",
-    "Please select an end date": "???????",
-    "End date cannot be earlier than start date": "????????????"
+    "Please enter the administrator password": "请输入管理员密码",
+    "Please select a start date": "请选择开始日期",
+    "Please select an end date": "请选择结束日期",
+    "End date cannot be earlier than start date": "结束日期不能早于开始日期"
   }
 }
