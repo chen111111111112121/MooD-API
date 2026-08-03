@@ -3,8 +3,8 @@ package service
 import (
 	"fmt"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -25,10 +25,25 @@ func buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP string)
 	return ctx
 }
 
+var channelAffinityUsageCacheTestSequence atomic.Uint64
+
+func newChannelAffinityUsageCacheTestIdentity(t *testing.T) (string, string) {
+	t.Helper()
+	sequence := channelAffinityUsageCacheTestSequence.Add(1)
+	return fmt.Sprintf("rule_%s_%d", t.Name(), sequence), fmt.Sprintf("fp_%s_%d", t.Name(), sequence)
+}
+
+func TestChannelAffinityUsageCacheTestIdentityIsUnique(t *testing.T) {
+	ruleNameA, keyFPA := newChannelAffinityUsageCacheTestIdentity(t)
+	ruleNameB, keyFPB := newChannelAffinityUsageCacheTestIdentity(t)
+
+	require.NotEqual(t, ruleNameA, ruleNameB)
+	require.NotEqual(t, keyFPA, keyFPB)
+}
+
 func TestObserveChannelAffinityUsageCacheByRelayFormat_ClaudeMode(t *testing.T) {
-	ruleName := fmt.Sprintf("rule_%d", time.Now().UnixNano())
+	ruleName, keyFP := newChannelAffinityUsageCacheTestIdentity(t)
 	usingGroup := "default"
-	keyFP := fmt.Sprintf("fp_%d", time.Now().UnixNano())
 	ctx := buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP)
 
 	usage := &dto.Usage{
@@ -53,9 +68,8 @@ func TestObserveChannelAffinityUsageCacheByRelayFormat_ClaudeMode(t *testing.T) 
 }
 
 func TestObserveChannelAffinityUsageCacheByRelayFormat_MixedMode(t *testing.T) {
-	ruleName := fmt.Sprintf("rule_%d", time.Now().UnixNano())
+	ruleName, keyFP := newChannelAffinityUsageCacheTestIdentity(t)
 	usingGroup := "default"
-	keyFP := fmt.Sprintf("fp_%d", time.Now().UnixNano())
 	ctx := buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP)
 
 	openAIUsage := &dto.Usage{
@@ -83,9 +97,8 @@ func TestObserveChannelAffinityUsageCacheByRelayFormat_MixedMode(t *testing.T) {
 }
 
 func TestObserveChannelAffinityUsageCacheByRelayFormat_UnsupportedModeKeepsEmpty(t *testing.T) {
-	ruleName := fmt.Sprintf("rule_%d", time.Now().UnixNano())
+	ruleName, keyFP := newChannelAffinityUsageCacheTestIdentity(t)
 	usingGroup := "default"
-	keyFP := fmt.Sprintf("fp_%d", time.Now().UnixNano())
 	ctx := buildChannelAffinityStatsContextForTest(ruleName, usingGroup, keyFP)
 
 	usage := &dto.Usage{
