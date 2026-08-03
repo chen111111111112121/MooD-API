@@ -3467,6 +3467,7 @@
     "Preset templates": "Предустановленные шаблоны",
     "preset.anthropic": "Anthropic",
     "preset.default": "По умолчанию",
+    "preset.mood": "MooD API",
     "preset.forest-whisper": "Лесной шёпот",
     "preset.lake-view": "Озёрный вид",
     "preset.lavender-dream": "Лавандовый сон",

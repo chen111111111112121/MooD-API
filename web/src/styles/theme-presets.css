@@ -32,6 +32,109 @@ For commercial licensing, please contact support@quantumnous.com
  *   blocks so an explicit user choice overrides the preset's default radius.
  */
 
+/* ── MooD API ─────────────────────────────────────────────────────────── */
+[data-theme-preset='mood'] {
+  --background: oklch(0.975 0.014 80.66);
+  --foreground: oklch(0.3262 0.0157 67.23);
+  --card: oklch(0.995 0.004 80.66);
+  --card-foreground: oklch(0.3262 0.0157 67.23);
+  --popover: oklch(0.995 0.004 80.66);
+  --popover-foreground: oklch(0.3262 0.0157 67.23);
+
+  --primary: oklch(0.7781 0.1268 78.05);
+  --primary-foreground: oklch(0.255 0.014 67.23);
+  --secondary: oklch(0.9352 0.0296 80.66);
+  --secondary-foreground: oklch(0.3262 0.0157 67.23);
+  --muted: oklch(0.95 0.02 80.66);
+  --muted-foreground: oklch(0.52 0.025 67.23);
+  --accent: oklch(0.91 0.045 12.24);
+  --accent-foreground: oklch(0.3262 0.0157 67.23);
+
+  --destructive: oklch(0.58 0.19 27);
+  --destructive-foreground: oklch(0.985 0.006 80.66);
+  --success: oklch(0.62 0.12 145);
+  --success-foreground: oklch(0.985 0.006 80.66);
+  --warning: oklch(0.8468 0.1441 90.15);
+  --warning-foreground: oklch(0.255 0.014 67.23);
+  --info: oklch(0.7949 0.0808 12.24);
+  --info-foreground: oklch(0.255 0.014 67.23);
+  --neutral: oklch(0.52 0.025 67.23);
+  --neutral-foreground: oklch(0.985 0.006 80.66);
+
+  --border: oklch(0.87 0.035 80.66);
+  --input: oklch(0.87 0.035 80.66);
+  --ring: oklch(0.7781 0.1268 78.05);
+
+  --chart-1: oklch(0.7781 0.1268 78.05);
+  --chart-2: oklch(0.7949 0.0808 12.24);
+  --chart-3: oklch(0.8468 0.1441 90.15);
+  --chart-4: oklch(0.62 0.12 145);
+  --chart-5: oklch(0.3262 0.0157 67.23);
+
+  --sidebar: oklch(0.952 0.024 80.66);
+  --sidebar-foreground: oklch(0.3262 0.0157 67.23);
+  --sidebar-primary: oklch(0.7781 0.1268 78.05);
+  --sidebar-primary-foreground: oklch(0.255 0.014 67.23);
+  --sidebar-accent: oklch(0.91 0.045 12.24);
+  --sidebar-accent-foreground: oklch(0.3262 0.0157 67.23);
+  --sidebar-border: oklch(0.87 0.035 80.66);
+  --sidebar-ring: oklch(0.7781 0.1268 78.05);
+
+  --skeleton-base: oklch(0.91 0.025 80.66);
+  --skeleton-highlight: oklch(0.965 0.012 80.66);
+  --radius: 1rem;
+}
+.dark [data-theme-preset='mood'] {
+  --background: oklch(0.205 0.012 67.23);
+  --foreground: oklch(0.9352 0.0296 80.66);
+  --card: oklch(0.25 0.014 67.23);
+  --card-foreground: oklch(0.9352 0.0296 80.66);
+  --popover: oklch(0.275 0.014 67.23);
+  --popover-foreground: oklch(0.9352 0.0296 80.66);
+
+  --primary: oklch(0.8468 0.1441 90.15);
+  --primary-foreground: oklch(0.225 0.014 67.23);
+  --secondary: oklch(0.32 0.02 67.23);
+  --secondary-foreground: oklch(0.9352 0.0296 80.66);
+  --muted: oklch(0.29 0.016 67.23);
+  --muted-foreground: oklch(0.76 0.026 80.66);
+  --accent: oklch(0.43 0.055 12.24);
+  --accent-foreground: oklch(0.95 0.025 80.66);
+
+  --destructive: oklch(0.68 0.18 25);
+  --destructive-foreground: oklch(0.985 0.006 80.66);
+  --success: oklch(0.72 0.12 145);
+  --success-foreground: oklch(0.205 0.012 67.23);
+  --warning: oklch(0.8468 0.1441 90.15);
+  --warning-foreground: oklch(0.205 0.012 67.23);
+  --info: oklch(0.82 0.075 12.24);
+  --info-foreground: oklch(0.205 0.012 67.23);
+  --neutral: oklch(0.76 0.026 80.66);
+  --neutral-foreground: oklch(0.205 0.012 67.23);
+
+  --border: oklch(1 0 0 / 12%);
+  --input: oklch(1 0 0 / 18%);
+  --ring: oklch(0.8468 0.1441 90.15);
+
+  --chart-1: oklch(0.8468 0.1441 90.15);
+  --chart-2: oklch(0.82 0.075 12.24);
+  --chart-3: oklch(0.7781 0.1268 78.05);
+  --chart-4: oklch(0.72 0.12 145);
+  --chart-5: oklch(0.9352 0.0296 80.66);
+
+  --sidebar: oklch(0.18 0.012 67.23);
+  --sidebar-foreground: oklch(0.9352 0.0296 80.66);
+  --sidebar-primary: oklch(0.8468 0.1441 90.15);
+  --sidebar-primary-foreground: oklch(0.205 0.012 67.23);
+  --sidebar-accent: oklch(0.38 0.045 12.24);
+  --sidebar-accent-foreground: oklch(0.95 0.025 80.66);
+  --sidebar-border: oklch(1 0 0 / 12%);
+  --sidebar-ring: oklch(0.8468 0.1441 90.15);
+
+  --skeleton-base: oklch(0.3 0.014 67.23);
+  --skeleton-highlight: oklch(0.38 0.018 67.23);
+}
+
 /* ── Underground ──────────────────────────────────────────────────────── */
 [data-theme-preset='underground'] {
   --primary: oklch(0.5315 0.0694 156.19);
@@ -418,18 +521,19 @@ For commercial licensing, please contact support@quantumnous.com
  * duplicating per-component dark-mode overrides.
  *
  * NOTE: `:not()` contributes its argument's specificity, so this selector
- * resolves to (0,3,0). Presets that define bespoke surfaces below need to
+ * resolves to (0,4,0). Presets that define bespoke surfaces below need to
  * either match that specificity or opt out here — the latter is cleaner.
  *
  * Opt-outs:
  *   - `default`: keeps neutral surfaces from :root.
+ *   - `mood`: keeps its bespoke cream, amber, and pink surface palette.
  *   - `anthropic`: warm cream surfaces are a brand choice, NOT a primary-mix
  *     derivation (the Anthropic system deliberately uses warm neutrals for
  *     cards/borders rather than tinting them with the clay accent).
  *   - `simple-large`: keeps intentionally neutral, high-contrast surfaces. */
 [data-theme-preset]:not([data-theme-preset='default']):not(
-  [data-theme-preset='anthropic']
-):not([data-theme-preset='simple-large']) {
+  [data-theme-preset='mood']
+):not([data-theme-preset='anthropic']):not([data-theme-preset='simple-large']) {
   --card: color-mix(in oklch, var(--primary) 3%, var(--background));
   --popover: color-mix(in oklch, var(--primary) 5%, var(--background));
   --muted: color-mix(in oklch, var(--primary) 7%, var(--background));
@@ -453,8 +557,10 @@ For commercial licensing, please contact support@quantumnous.com
 }
 .dark
   [data-theme-preset]:not([data-theme-preset='default']):not(
-    [data-theme-preset='anthropic']
-  ):not([data-theme-preset='simple-large']) {
+    [data-theme-preset='mood']
+  ):not([data-theme-preset='anthropic']):not(
+    [data-theme-preset='simple-large']
+  ) {
   --card: color-mix(in oklch, var(--primary) 8%, var(--background));
   --popover: color-mix(in oklch, var(--primary) 12%, var(--background));
   --muted: color-mix(in oklch, var(--primary) 12%, var(--background));
@@ -484,7 +590,7 @@ For commercial licensing, please contact support@quantumnous.com
  *
  * Anthropic is opted out of the semantic surface bridge above so these
  * bespoke warm-neutral surface tokens win the cascade. Without the opt-out,
- * the bridge selector (specificity 0,3,0 because of `:not()`) would override
+ * the bridge selector (specificity 0,4,0 because of `:not()`) would override
  * this block (specificity 0,1,0) and tint every surface with the clay
  * accent — producing the peach/pink look that doesn't match Anthropic.
  *
