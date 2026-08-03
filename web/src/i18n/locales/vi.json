@@ -5228,6 +5228,10 @@
     "Zero retention": "Không lưu dữ liệu",
     "Zhipu": "Zhipu",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Please enter the administrator password": "Vui l?ng nh?p m?t kh?u qu?n tr? vi?n",
+    "Please select a start date": "Vui l?ng ch?n ng?y b?t ??u",
+    "Please select an end date": "Vui l?ng ch?n ng?y k?t th?c",
+    "End date cannot be earlier than start date": "Ng?y k?t th?c kh?ng th? s?m h?n ng?y b?t ??u"
   }
 }

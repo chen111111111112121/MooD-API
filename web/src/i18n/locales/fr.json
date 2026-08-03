@@ -5228,6 +5228,10 @@
     "Zero retention": "Aucune rétention",
     "Zhipu": "Zhipu",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Please enter the administrator password": "Veuillez saisir le mot de passe administrateur",
+    "Please select a start date": "Veuillez s?lectionner une date de d?but",
+    "Please select an end date": "Veuillez s?lectionner une date de fin",
+    "End date cannot be earlier than start date": "La date de fin ne peut pas pr?c?der la date de d?but"
   }
 }

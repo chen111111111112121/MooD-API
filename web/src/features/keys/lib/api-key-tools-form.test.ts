@@ -1,6 +1,3 @@
-import assert from 'node:assert/strict'
-import { test } from 'node:test'
-
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -19,11 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
 import type { TFunction } from 'i18next'
 
 import {
   getExportUsageFormSchema,
   getResetQuotaFormSchema,
+  getTokenUsageTimeRange,
 } from './api-key-tools-form'
 
 const t = ((key: string) => key) as TFunction
@@ -32,6 +33,25 @@ test('reset quota form requires the administrator password', () => {
   const schema = getResetQuotaFormSchema(t)
   assert.equal(schema.safeParse({ password: '' }).success, false)
   assert.equal(schema.safeParse({ password: 'secret' }).success, true)
+})
+
+test('usage export form rejects invalid calendar dates', () => {
+  const schema = getExportUsageFormSchema(t)
+
+  assert.equal(
+    schema.safeParse({
+      startDate: '2026-02-30',
+      endDate: '2026-03-01',
+    }).success,
+    false
+  )
+  assert.equal(
+    schema.safeParse({
+      startDate: '2026-02-28',
+      endDate: '2026-02-3',
+    }).success,
+    false
+  )
 })
 
 test('usage export form rejects an inverted date range', () => {
@@ -43,6 +63,10 @@ test('usage export form rejects an inverted date range', () => {
     }).success,
     false
   )
+})
+
+test('usage export form accepts an inclusive same-day range', () => {
+  const schema = getExportUsageFormSchema(t)
   assert.equal(
     schema.safeParse({
       startDate: '2026-07-29',
@@ -50,4 +74,43 @@ test('usage export form rejects an inverted date range', () => {
     }).success,
     true
   )
+
+  const range = getTokenUsageTimeRange({
+    startDate: '2026-07-29',
+    endDate: '2026-07-29',
+  })
+  const start = new Date(2026, 6, 29)
+  const end = new Date(start)
+  end.setDate(end.getDate() + 1)
+
+  assert.equal(range.startTime, Math.floor(start.getTime() / 1000))
+  assert.equal(range.endTime, Math.floor(end.getTime() / 1000))
+  assert.ok(range.endTime > range.startTime)
+})
+
+test('usage export range advances the end date with local calendar semantics across DST', () => {
+  const originalTimeZone = process.env.TZ
+  process.env.TZ = 'America/New_York'
+
+  try {
+    const range = getTokenUsageTimeRange({
+      startDate: '2026-03-08',
+      endDate: '2026-03-08',
+    })
+    const start = new Date(2026, 2, 8)
+    const end = new Date(start)
+    end.setDate(end.getDate() + 1)
+
+    assert.equal(range.startTime, Math.floor(start.getTime() / 1000))
+    assert.equal(range.endTime, Math.floor(end.getTime() / 1000))
+    assert.ok(range.endTime > range.startTime)
+
+    if (
+      Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York'
+    ) {
+      assert.equal(range.endTime - range.startTime, 23 * 60 * 60)
+    }
+  } finally {
+    process.env.TZ = originalTimeZone
+  }
 })
