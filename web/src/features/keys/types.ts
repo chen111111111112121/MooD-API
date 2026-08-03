@@ -93,6 +93,31 @@ export interface ApiKeyFormData {
   group: string
   cross_group_retry: boolean
 }
+export interface TokenQuotaResetResult {
+  reset_count: number
+  restored_quota: number
+}
+
+export interface TokenUsageSummary {
+  token_id: number
+  token_name: string
+  masked_key: string
+  deleted: boolean
+  consumed_quota: number
+  refunded_quota: number
+  net_quota: number
+  request_count: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+}
+
+export interface TokenUsageExportResult {
+  start_time: number
+  end_time: number
+  log_consume_enabled: boolean
+  rows: TokenUsageSummary[]
+}
 
 // ============================================================================
 // Dialog Types
@@ -104,3 +129,5 @@ export type ApiKeysDialogType =
   | 'delete'
   | 'batch-delete'
   | 'cc-switch'
+  | 'reset-quota'
+  | 'export-usage'

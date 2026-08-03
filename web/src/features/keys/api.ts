@@ -25,6 +25,8 @@ import type {
   GetApiKeysResponse,
   SearchApiKeysParams,
   ApiKeyFormData,
+  TokenQuotaResetResult,
+  TokenUsageExportResult,
 } from './types'
 
 // ============================================================================
@@ -114,5 +116,26 @@ export async function fetchTokenKeysBatch(ids: number[]): Promise<{
   data?: { keys: Record<number, string> }
 }> {
   const res = await api.post('/api/token/batch/keys', { ids })
+  return res.data
+}
+
+// Reset quota for all API keys
+export async function resetAllApiKeyQuotas(
+  password: string
+): Promise<ApiResponse<TokenQuotaResetResult>> {
+  const res = await api.post('/api/token/quota/reset', { password })
+  return res.data
+}
+
+// Export API key token usage for a time range
+export async function exportApiKeyUsage(
+  startTime: number,
+  endTime: number
+): Promise<ApiResponse<TokenUsageExportResult>> {
+  const params = new URLSearchParams({
+    start_time: String(startTime),
+    end_time: String(endTime),
+  })
+  const res = await api.get(`/api/token/usage/export?${params.toString()}`)
   return res.data
 }
