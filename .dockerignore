@@ -5,6 +5,11 @@
 .gitignore
 Makefile
 docs
+.worktrees
+.env
+.env.*
+data
+logs
 .eslintcache
 .gocache
 /web/node_modules

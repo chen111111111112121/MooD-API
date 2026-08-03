@@ -1,10 +1,12 @@
 <div align="center">
 
-![new-api](/web/public/logo.png)
+![MooD API](/web/public/mood-api-logo.png)
 
-# New API
+# MooD API
 
 🍥 **Next-Generation LLM Gateway and AI Asset Management System**
+**MooD API is a downstream customization of [new-api](https://github.com/QuantumNous/new-api). It preserves the upstream license, credits, and attribution requirements.**
+
 
 <p align="center">
   <a href="./README.zh_CN.md">简体中文</a> |
@@ -107,6 +109,25 @@
 ---
 
 ## 🚀 Quick Start
+
+### Windows (MooD API)
+
+This Compose file is an **isolated upstream-migration candidate**, not an in-place upgrade of a running MooD API. Its default project, containers, PostgreSQL/Redis volumes, and network all use the `mood-api-upstream-migration` prefix. It also binds the candidate to `127.0.0.1:3001` by default, while retaining configurable Windows bind paths plus `./data` and `./logs` for candidate state.
+
+> [!WARNING]
+> `docker compose ... config` is a safe syntax/configuration preflight only. Do **not** run `up`, remove existing MooD resources, reuse the production port, or switch traffic without a separately approved maintenance window.
+
+```powershell
+Copy-Item .env.windows.example .env.windows
+notepad .env.windows
+docker compose -f compose.windows.yml --env-file .env.windows config
+```
+
+#### Controlled migration and rollback
+
+1. Record the current production image, ports, container names, bind mounts, and data backups before any cutover. Do not use destructive commands such as `docker compose down -v` against the existing deployment.
+2. Obtain explicit approval for a maintenance window before running `docker compose -f compose.windows.yml --env-file .env.windows up -d` or changing traffic. The candidate must keep its isolated default resource names and non-production port unless an in-place migration is separately designed and approved.
+3. If the candidate fails, stop or remove **only** `mood-api-upstream-migration*` resources and restore traffic to the unchanged existing MooD API. Because this default configuration never reuses the production containers, volumes, network, data directory, or logs directory, rollback does not modify the existing deployment.
 
 ### Using Docker Compose (Recommended)
 

@@ -1,0 +1,99 @@
+name: mood-api-upstream-migration
+
+services:
+  new-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mood-api-upstream-migration
+    restart: unless-stopped
+    command: --log-dir /app/logs
+    env_file: [.env.windows]
+    ports:
+      - "${HOST_BIND_IP:-127.0.0.1}:${APP_PORT:-3001}:3000"
+    volumes:
+      - ./data:/data
+      - ./logs:/app/logs
+    environment:
+      SQL_DSN: "postgresql://${POSTGRES_USER:-mood_api}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-mood_api}?sslmode=disable"
+      REDIS_CONN_STRING: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      SESSION_SECRET: "${SESSION_SECRET:?SESSION_SECRET is required}"
+      CRYPTO_SECRET: "${CRYPTO_SECRET:?CRYPTO_SECRET is required}"
+      CUSTOM_SYSTEM_NAME: "${CUSTOM_SYSTEM_NAME:-MooD API}"
+      CUSTOM_LOGO: "${CUSTOM_LOGO:-/mood-api-logo.png}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      ERROR_LOG_ENABLED: "true"
+      BATCH_UPDATE_ENABLED: "true"
+      NODE_NAME: "${NODE_NAME:-mood-api-upstream-migration-1}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - new-api-network
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget -q -O - http://localhost:3000/api/status | grep -q '"success":[[:space:]]*true'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: mood-api-upstream-migration-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-mood_api}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
+      POSTGRES_DB: "${POSTGRES_DB:-mood_api}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - new-api-network
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  redis:
+    image: redis:7-alpine
+    container_name: mood-api-upstream-migration-redis
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"
+      TZ: "${TZ:-Asia/Shanghai}"
+    volumes:
+      - redis_data:/data
+    networks:
+      - new-api-network
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - redis-cli -a "$$REDIS_PASSWORD" ping | grep -q PONG
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  postgres_data:
+    name: mood-api-upstream-migration-postgres-data
+  redis_data:
+    name: mood-api-upstream-migration-redis-data
+
+networks:
+  new-api-network:
+    name: mood-api-upstream-migration-network
+    driver: bridge

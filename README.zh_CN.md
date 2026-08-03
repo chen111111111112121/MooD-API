@@ -1,10 +1,12 @@
 <div align="center">
 
-![new-api](/web/public/logo.png)
+![MooD API](/web/public/mood-api-logo.png)
 
-# New API
+# MooD API
 
 🍥 **新一代大模型网关与AI资产管理系统**
+**MooD API 是基于 [new-api](https://github.com/QuantumNous/new-api) 的下游定制版本；保留上游许可证、署名与归属要求。**
+
 
 <p align="center">
   简体中文 |
@@ -107,6 +109,25 @@
 ---
 
 ## 🚀 快速开始
+
+### Windows（MooD API）
+
+此 Compose 文件是**隔离的上游迁移候选环境**，不是对正在运行的 MooD API 进行原地升级。其默认 Compose 项目、容器、PostgreSQL/Redis 卷和网络均使用 `mood-api-upstream-migration` 前缀；候选环境默认绑定 `127.0.0.1:3001`，同时保留可配置的 Windows 绑定路径以及候选环境专用的 `./data`、`./logs` 状态目录。
+
+> [!WARNING]
+> `docker compose ... config` 仅进行安全的语法/配置预检。未经过单独批准的维护窗口时，**不要**执行 `up`、删除现有 MooD 资源、复用生产端口或切换流量。
+
+```powershell
+Copy-Item .env.windows.example .env.windows
+notepad .env.windows
+docker compose -f compose.windows.yml --env-file .env.windows config
+```
+
+#### 受控迁移与回滚
+
+1. 在任何切换前，记录当前生产镜像、端口、容器名、绑定挂载，并完成数据备份。不要对现有部署执行 `docker compose down -v` 等破坏性命令。
+2. 只有取得明确的维护窗口批准后，才能执行 `docker compose -f compose.windows.yml --env-file .env.windows up -d` 或切换流量。候选环境必须保留隔离的默认资源名和非生产端口；原地迁移必须另行设计和批准。
+3. 若候选环境失败，只停止或删除 `mood-api-upstream-migration*` 资源，并把流量恢复到未变化的现有 MooD API。默认配置绝不会复用生产容器、卷、网络、数据目录或日志目录，因此回滚不会修改现有部署。
 
 ### 使用 Docker Compose（推荐）
 
