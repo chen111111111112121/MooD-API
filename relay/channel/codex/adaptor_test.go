@@ -298,8 +298,8 @@ func TestCodexResponsesImageShortcut(t *testing.T) {
 		if !gjson.GetBytes(payload, "stream").Bool() || gjson.GetBytes(payload, "store").Bool() {
 			t.Fatalf("stream/store = %s, want stream=true and store=false", payload)
 		}
-		if !info.IsStream {
-			t.Fatal("RelayInfo.IsStream = false, want true for forced Codex image stream")
+		if info.IsStream {
+			t.Fatal("RelayInfo.IsStream = true before upstream success")
 		}
 	})
 
@@ -351,8 +351,8 @@ func TestCodexResponsesImageShortcut(t *testing.T) {
 		if got := gjson.GetBytes(payload, "tools.0.model").String(); got != CodexImageModel {
 			t.Fatalf("tool model = %q, want %q", got, CodexImageModel)
 		}
-		if !info.IsStream {
-			t.Fatal("RelayInfo.IsStream = false, want forced stream for image tool")
+		if info.IsStream {
+			t.Fatal("RelayInfo.IsStream = true before upstream success")
 		}
 	})
 
@@ -482,6 +482,27 @@ func TestCodexAdaptorResponsesCompactKeepsNormalRequest(t *testing.T) {
 	}
 	if info.IsStream || c.GetBool(contextKeyCodexResponsesImageShortcut) {
 		t.Fatal("compact request unexpectedly enabled image shortcut streaming")
+	}
+}
+
+func TestCodexSetupRequestHeaderUsesSSEForResponsesImageShortcut(t *testing.T) {
+	adaptor := &Adaptor{}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := codexImageTestRelayInfo(relayconstant.RelayModeResponses, "https://chatgpt.example")
+	c.Set(contextKeyCodexResponsesImageShortcut, true)
+	header := make(http.Header)
+	if err := adaptor.SetupRequestHeader(c, &header, info); err != nil {
+		t.Fatalf("SetupRequestHeader() error = %v", err)
+	}
+	if info.IsStream {
+		t.Fatal("shortcut header setup must not mark the downstream response as streaming")
+	}
+	if got := header.Get("Accept"); got != "text/event-stream" {
+		t.Fatalf("Accept = %q, want text/event-stream", got)
+	}
+	if got := header.Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
 	}
 }
 

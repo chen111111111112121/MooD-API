@@ -104,6 +104,12 @@ func TestResponsesHelperMapsCodexShortcutInputErrorsToNonRetryable400(t *testing
 func TestResponsesHelperUsesCodexErrorHandlerForShortcutSSEFailure(t *testing.T) {
 	service.InitHttpClient()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Accept"); got != "text/event-stream" {
+			t.Errorf("Accept = %q, want text/event-stream", got)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Content-Type = %q, want application/json", got)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusUnprocessableEntity)
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"image shortcut denied\",\"type\":\"image_generation_error\",\"code\":\"image_denied\"}}}\n\n")
@@ -128,43 +134,68 @@ func TestResponsesHelperUsesCodexErrorHandlerForShortcutSSEFailure(t *testing.T)
 	if openAIError.Message != "image shortcut denied" || openAIError.Type != "image_generation_error" {
 		t.Errorf("Codex SSE error = %#v, want preserved Codex message/type", openAIError)
 	}
+	if got := c.Writer.Header().Get("Content-Type"); got == "text/event-stream" {
+		t.Errorf("failed shortcut leaked downstream SSE Content-Type %q", got)
+	}
+	c.JSON(apiErr.StatusCode, openAIError)
+	if got := c.Writer.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+		t.Errorf("shortcut error Content-Type = %q, want application/json", got)
+	}
 }
 
-func TestResponsesHelperRestoresCodexShortcutStreamStateBeforeNonCodexRetry(t *testing.T) {
+func TestResponsesHelperRestoresCodexShortcutStateBeforePassThroughRetry(t *testing.T) {
 	service.InitHttpClient()
 	codexUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Accept"); got != "text/event-stream" {
+			t.Errorf("Codex Accept = %q, want text/event-stream", got)
+		}
+		if got := r.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("Codex Content-Type = %q, want application/json", got)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"retry Codex failure\"}}}\n\n")
 	}))
 	defer codexUpstream.Close()
 
-	var retryAccept string
+	var retryBody []byte
+	var retryContentLength int64
+	var retryContentType string
 	openAIUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		retryAccept = r.Header.Get("Accept")
+		var err error
+		retryBody, err = io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read retry body: %v", err)
+		}
+		retryContentLength = r.ContentLength
+		retryContentType = r.Header.Get("Content-Type")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"id":"resp_retry","status":"completed","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}`)
 	}))
 	defer openAIUpstream.Close()
 
 	originalPassThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled
-	model_setting.GetGlobalSettings().PassThroughRequestEnabled = false
+	model_setting.GetGlobalSettings().PassThroughRequestEnabled = true
 	defer func() { model_setting.GetGlobalSettings().PassThroughRequestEnabled = originalPassThrough }()
 
 	c, info := newResponsesHelperTestContext(t, `{"model":"gpt-image-2","input":"draw retry"}`, codex.CodexImageModel)
-	setResponsesHelperChannel(c, constant.ChannelTypeCodex, codexUpstream.URL, `{"access_token":"token","account_id":"account"}`, false)
+	setResponsesHelperChannel(c, constant.ChannelTypeCodex, codexUpstream.URL, `{"access_token":"token","account_id":"account"}`, true)
 	if apiErr := ResponsesHelper(c, info); apiErr == nil {
 		t.Fatal("failed Codex shortcut returned nil error")
 	}
 	if info.IsStream {
 		t.Fatal("failed Codex shortcut leaked IsStream into retry state")
 	}
+	if got := c.Writer.Header().Get("Content-Type"); got == "text/event-stream" {
+		t.Errorf("failed Codex shortcut leaked downstream SSE Content-Type %q", got)
+	}
 
+	rawRetryBody := `{"model":"gpt-4.1","input":"retry normally"}`
 	info.OriginModelName = "gpt-4.1"
 	info.Request = &dto.OpenAIResponsesRequest{Model: "gpt-4.1", Input: []byte(`"retry normally"`)}
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-4.1","input":"retry normally"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(rawRetryBody))
 	c.Request.Header.Set("Content-Type", "application/json")
-	setResponsesHelperChannel(c, constant.ChannelTypeOpenAI, openAIUpstream.URL, "openai-key", false)
+	setResponsesHelperChannel(c, constant.ChannelTypeOpenAI, openAIUpstream.URL, "openai-key", true)
 	common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4.1")
 	if apiErr := ResponsesHelper(c, info); apiErr != nil {
 		t.Fatalf("non-Codex retry error = %#v", apiErr)
@@ -172,8 +203,20 @@ func TestResponsesHelperRestoresCodexShortcutStreamStateBeforeNonCodexRetry(t *t
 	if info.IsStream {
 		t.Error("non-Codex retry inherited Codex streaming state")
 	}
-	if retryAccept == "text/event-stream" {
-		t.Error("non-Codex retry inherited Codex SSE Accept header")
+	if retryContentType != "application/json" {
+		t.Errorf("retry upstream Content-Type = %q, want application/json", retryContentType)
+	}
+	if string(retryBody) != rawRetryBody {
+		t.Errorf("retry body = %q, want original %q", retryBody, rawRetryBody)
+	}
+	if retryContentLength != int64(len(rawRetryBody)) {
+		t.Errorf("retry Content-Length = %d, want %d", retryContentLength, len(rawRetryBody))
+	}
+	if info.UpstreamRequestBodySize != int64(len(rawRetryBody)) {
+		t.Errorf("retry UpstreamRequestBodySize = %d, want %d", info.UpstreamRequestBodySize, len(rawRetryBody))
+	}
+	if got := c.Writer.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
+		t.Errorf("nonstream retry Content-Type = %q, want application/json", got)
 	}
 }
 

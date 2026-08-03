@@ -86,6 +86,7 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 		}
+		info.UpstreamRequestBodySize = storage.Size()
 		requestBody = common.ReaderOnly(storage)
 	} else {
 		originalIsStream := info.IsStream
@@ -151,6 +152,12 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError
 		}
+	}
+
+	if isCodexResponsesImageShortcut(c, info) {
+		// The Codex image shortcut is delivered as SSE, but delay exposing that
+		// downstream stream state until the upstream request has succeeded.
+		info.IsStream = true
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)

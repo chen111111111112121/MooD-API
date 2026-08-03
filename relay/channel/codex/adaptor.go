@@ -55,11 +55,10 @@ func (a *Adaptor) ConvertEmbeddingRequest(c *gin.Context, info *relaycommon.Rela
 func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) (any, error) {
 	isCompact := info != nil && info.RelayMode == relayconstant.RelayModeResponsesCompact
 	if converted, matched, err := buildCodexResponsesImageShortcutRequest(request, isCompact); matched || err != nil {
-		// The Codex image tool always returns an SSE response. Keep the relay
-		// handler aligned with the converted upstream request, even when the
-		// client omitted stream=true on its shortcut request.
-		if matched && err == nil && info != nil {
-			info.IsStream = true
+		// The Codex image tool always requests an SSE upstream response. Keep this
+		// as a request marker until the upstream succeeds so error responses and
+		// retries do not inherit downstream SSE headers.
+		if matched && err == nil && c != nil {
 			c.Set(contextKeyCodexResponsesImageShortcut, true)
 		}
 		return converted, err
@@ -206,7 +205,8 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 	// Clients may omit it or include parameters like `application/json; charset=utf-8`,
 	// which can be rejected by the upstream. Force the exact media type.
 	req.Set("Content-Type", "application/json")
-	if info.IsStream || info.RelayMode == relayconstant.RelayModeImagesGenerations ||
+	if info.IsStream || c.GetBool(contextKeyCodexResponsesImageShortcut) ||
+		info.RelayMode == relayconstant.RelayModeImagesGenerations ||
 		info.RelayMode == relayconstant.RelayModeImagesEdits {
 		req.Set("Accept", "text/event-stream")
 	} else if req.Get("Accept") == "" {
