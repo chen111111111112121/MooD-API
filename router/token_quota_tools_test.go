@@ -1,11 +1,14 @@
 package router
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -15,7 +18,18 @@ import (
 	"gorm.io/gorm"
 )
 
-func setupTokenQuotaToolsRouter(t *testing.T) (*gin.Engine, string, string) {
+var tokenQuotaToolsRouterSequence atomic.Uint64
+
+type tokenQuotaToolsRouterFixture struct {
+	engine            *gin.Engine
+	ordinaryToken     string
+	adminToken        string
+	db                *gorm.DB
+	adminID           int
+	expectedAuditLogs atomic.Int64
+}
+
+func setupTokenQuotaToolsRouter(t *testing.T) *tokenQuotaToolsRouterFixture {
 	t.Helper()
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
@@ -25,9 +39,11 @@ func setupTokenQuotaToolsRouter(t *testing.T) (*gin.Engine, string, string) {
 	previousCriticalRateLimit := common.CriticalRateLimitEnable
 
 	gin.SetMode(gin.TestMode)
-	db, err := gorm.Open(sqlite.Open("file:token-quota-tools-router?mode=memory&cache=shared"), &gorm.Config{})
+	dsn := fmt.Sprintf("file:token-quota-tools-router-%s-%d?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "-"), tokenQuotaToolsRouterSequence.Add(1))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Log{}))
+	fixture := &tokenQuotaToolsRouterFixture{db: db}
 	model.DB = db
 	model.LOG_DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
@@ -35,6 +51,7 @@ func setupTokenQuotaToolsRouter(t *testing.T) (*gin.Engine, string, string) {
 	common.GlobalApiRateLimitEnable = false
 	common.CriticalRateLimitEnable = true
 	t.Cleanup(func() {
+		fixture.waitForExpectedAuditLogs(t)
 		model.DB = previousDB
 		model.LOG_DB = previousLogDB
 		common.SetDatabaseTypes(previousMainDBType, previousLogDBType)
@@ -71,9 +88,34 @@ func setupTokenQuotaToolsRouter(t *testing.T) (*gin.Engine, string, string) {
 	admin.SetAccessToken("quota-route-admin-token")
 	require.NoError(t, db.Create(admin).Error)
 
-	engine := gin.New()
-	SetApiRouter(engine)
-	return engine, ordinary.GetAccessToken(), admin.GetAccessToken()
+	fixture.engine = gin.New()
+	fixture.ordinaryToken = ordinary.GetAccessToken()
+	fixture.adminToken = admin.GetAccessToken()
+	fixture.adminID = admin.Id
+	SetApiRouter(fixture.engine)
+	return fixture
+}
+
+func (fixture *tokenQuotaToolsRouterFixture) expectAdminAudit() {
+	fixture.expectedAuditLogs.Add(1)
+}
+
+func (fixture *tokenQuotaToolsRouterFixture) waitForExpectedAuditLogs(t *testing.T) {
+	t.Helper()
+	expectedAuditLogs := fixture.expectedAuditLogs.Load()
+	if expectedAuditLogs == 0 {
+		return
+	}
+
+	var persistedAuditLogs int64
+	require.Eventually(t, func() bool {
+		persistedAuditLogs = 0
+		err := fixture.db.Model(&model.Log{}).
+			Where("type = ? AND user_id = ?", model.LogTypeManage, fixture.adminID).
+			Count(&persistedAuditLogs).Error
+		return err == nil && persistedAuditLogs >= expectedAuditLogs
+	}, 2*time.Second, 10*time.Millisecond,
+		"expected %d fallback admin audit log(s), persisted %d", expectedAuditLogs, persistedAuditLogs)
 }
 
 func newTokenQuotaToolRequest(method string, target string, body string, accessToken string) *http.Request {
@@ -90,7 +132,7 @@ func newTokenQuotaToolRequest(method string, target string, body string, accessT
 }
 
 func TestTokenQuotaToolRoutesRequireAdminAndReachStaticHandlers(t *testing.T) {
-	engine, ordinaryToken, adminToken := setupTokenQuotaToolsRouter(t)
+	fixture := setupTokenQuotaToolsRouter(t)
 
 	protectedRoutes := []struct {
 		name   string
@@ -104,9 +146,9 @@ func TestTokenQuotaToolRoutesRequireAdminAndReachStaticHandlers(t *testing.T) {
 
 	for _, route := range protectedRoutes {
 		t.Run("ordinary user is denied "+route.name, func(t *testing.T) {
-			request := newTokenQuotaToolRequest(route.method, route.target, route.body, ordinaryToken)
+			request := newTokenQuotaToolRequest(route.method, route.target, route.body, fixture.ordinaryToken)
 			response := httptest.NewRecorder()
-			engine.ServeHTTP(response, request)
+			fixture.engine.ServeHTTP(response, request)
 
 			require.Equal(t, http.StatusForbidden, response.Code)
 			require.Contains(t, response.Body.String(), "AUTH_INSUFFICIENT_PRIVILEGE")
@@ -115,9 +157,12 @@ func TestTokenQuotaToolRoutesRequireAdminAndReachStaticHandlers(t *testing.T) {
 
 	for _, route := range protectedRoutes {
 		t.Run("admin reaches static "+route.name+" handler", func(t *testing.T) {
-			request := newTokenQuotaToolRequest(route.method, route.target, route.body, adminToken)
+			if route.method == http.MethodPost {
+				fixture.expectAdminAudit()
+			}
+			request := newTokenQuotaToolRequest(route.method, route.target, route.body, fixture.adminToken)
 			response := httptest.NewRecorder()
-			engine.ServeHTTP(response, request)
+			fixture.engine.ServeHTTP(response, request)
 
 			require.Equal(t, http.StatusOK, response.Code)
 			require.Contains(t, response.Body.String(), `"success":false`)
