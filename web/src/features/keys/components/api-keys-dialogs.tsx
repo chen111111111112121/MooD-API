@@ -20,6 +20,8 @@ import { ApiKeysDeleteDialog } from './api-keys-delete-dialog'
 import { ApiKeysMutateDrawer } from './api-keys-mutate-drawer'
 import { useApiKeys } from './api-keys-provider'
 import { CCSwitchDialog } from './dialogs/cc-switch-dialog'
+import { ExportUsageDialog } from './dialogs/export-usage-dialog'
+import { ResetQuotaDialog } from './dialogs/reset-quota-dialog'
 
 export function ApiKeysDialogs() {
   const { open, setOpen, currentRow, resolvedKey } = useApiKeys()
@@ -36,6 +38,14 @@ export function ApiKeysDialogs() {
         open={open === 'cc-switch'}
         onOpenChange={(isOpen) => !isOpen && setOpen(null)}
         tokenKey={resolvedKey}
+      />
+      <ResetQuotaDialog
+        open={open === 'reset-quota'}
+        onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+      />
+      <ExportUsageDialog
+        open={open === 'export-usage'}
+        onOpenChange={(isOpen) => !isOpen && setOpen(null)}
       />
     </>
   )
