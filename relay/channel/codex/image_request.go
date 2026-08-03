@@ -189,6 +189,9 @@ func collectImageEditInputs(c *gin.Context, request dto.ImageRequest) ([]string,
 			var err error
 			form, err = common.ParseMultipartFormReusable(c)
 			if err != nil {
+				if common.IsRequestBodyTooLargeError(err) {
+					return nil, "", nil, false, imageRequestTooLargeErrorf("parse multipart image edit form: %w", err)
+				}
 				return nil, "", nil, false, fmt.Errorf("parse multipart image edit form: %w", err)
 			}
 			ownsForm = true

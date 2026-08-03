@@ -435,6 +435,35 @@ func TestBuildCodexImageEditRequestRejectsMissingImage(t *testing.T) {
 	}
 }
 
+func TestBuildCodexImageEditRequestClassifiesOversizedMultipartBodyAs413(t *testing.T) {
+	originalMaxRequestBodyMB := constant.MaxRequestBodyMB
+	constant.MaxRequestBodyMB = 1
+	t.Cleanup(func() {
+		constant.MaxRequestBodyMB = originalMaxRequestBodyMB
+	})
+
+	data := append(pngBytes("oversized"), bytes.Repeat([]byte{0}, 1<<20)...)
+	c := multipartEditContext(t, nil, []multipartEditFile{{
+		field: "image", name: "oversized.png", contentType: "image/png", data: data,
+	}})
+	t.Cleanup(func() {
+		_ = c.Request.Body.Close()
+		if c.Request.MultipartForm != nil {
+			_ = c.Request.MultipartForm.RemoveAll()
+		}
+	})
+
+	_, err := buildCodexImageResponsesRequest(c, &relaycommon.RelayInfo{
+		RelayMode: relayconstant.RelayModeImagesEdits,
+	}, dto.ImageRequest{Prompt: "edit"})
+	if err == nil {
+		t.Fatal("buildCodexImageResponsesRequest() returned nil error")
+	}
+	clientErr, ok := AsImageRequestClientError(err)
+	if !ok || clientErr.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("error = %#v, want typed HTTP 413 client error", err)
+	}
+}
 func TestBuildCodexImageEditRequestMultipartImagesMaskAndOptions(t *testing.T) {
 	c := multipartEditContext(t, map[string]string{
 		"response_format":    "URL",
