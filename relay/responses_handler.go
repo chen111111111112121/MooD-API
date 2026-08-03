@@ -7,7 +7,9 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -77,16 +79,25 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	}
 	adaptor.Init(info)
 	var requestBody io.Reader
-	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+	globalPassThrough := model_setting.GetGlobalSettings().PassThroughRequestEnabled
+	channelPassThrough := info.ChannelSetting.PassThroughBodyEnabled
+	if !shouldConvertOpenAIResponsesRequest(info, *request, globalPassThrough, channelPassThrough) {
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 		}
 		requestBody = common.ReaderOnly(storage)
 	} else {
+		originalIsStream := info.IsStream
 		convertedRequest, err := adaptor.ConvertOpenAIResponsesRequest(c, info, *request)
 		if err != nil {
-			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+			return newResponsesConversionError(err)
+		}
+		if isCodexResponsesImageShortcut(c, info) {
+			defer func() {
+				info.IsStream = originalIsStream
+				c.Set(codexResponsesImageShortcutContextKey, false)
+			}()
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 		jsonData, err := common.Marshal(convertedRequest)
@@ -131,8 +142,12 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		httpResp = resp.(*http.Response)
 
 		if httpResp.StatusCode != http.StatusOK {
-			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
-			// reset status code 重置状态码
+			if isCodexResponsesImageShortcut(c, info) {
+				newAPIError = codex.CodexErrorHandler(httpResp)
+			} else {
+				newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+			}
+			// reset status code
 			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
 			return newAPIError
 		}
@@ -169,4 +184,51 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 		service.PostTextConsumeQuota(c, info, usageDto, nil)
 	}
 	return nil
+}
+
+const codexResponsesImageShortcutContextKey = "codex_responses_image_shortcut"
+
+func shouldConvertOpenAIResponsesRequest(info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest, globalPassThrough, channelPassThrough bool) bool {
+	if !globalPassThrough && !channelPassThrough {
+		return true
+	}
+	return isCodexResponsesImageShortcutRequest(info, request)
+}
+
+func isCodexResponsesImageShortcutRequest(info *relaycommon.RelayInfo, request dto.OpenAIResponsesRequest) bool {
+	if info == nil || info.ApiType != constant.APITypeCodex || info.RelayMode != relayconstant.RelayModeResponses {
+		return false
+	}
+	if strings.TrimSpace(request.Model) == codex.CodexImageModel {
+		return true
+	}
+	if len(request.Tools) == 0 || common.GetJsonType(request.Tools) != "array" {
+		return false
+	}
+	var tools []map[string]any
+	if err := common.Unmarshal(request.Tools, &tools); err != nil {
+		return false
+	}
+	for _, tool := range tools {
+		if common.Interface2String(tool["type"]) == "image_generation" {
+			return true
+		}
+	}
+	return false
+}
+
+func isCodexResponsesImageShortcut(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	return info != nil && info.ApiType == constant.APITypeCodex && c.GetBool(codexResponsesImageShortcutContextKey)
+}
+
+func newResponsesConversionError(err error) *types.NewAPIError {
+	if clientErr, ok := codex.AsImageRequestClientError(err); ok {
+		return types.NewErrorWithStatusCode(
+			clientErr,
+			types.ErrorCodeInvalidRequest,
+			clientErr.StatusCode,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
+	return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 }
