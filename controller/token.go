@@ -357,3 +357,64 @@ func GetTokenKeysBatch(c *gin.Context) {
 	}
 	common.ApiSuccess(c, gin.H{"keys": keysMap})
 }
+
+type resetAllTokenQuotasRequest struct {
+	Password string `json:"password"`
+}
+
+func ResetAllTokenQuotas(c *gin.Context) {
+	var request resetAllTokenQuotasRequest
+	if err := c.ShouldBindJSON(&request); err != nil || request.Password == "" {
+		common.ApiErrorMsg(c, "?????????")
+		return
+	}
+
+	userID := c.GetInt("id")
+	user, err := model.GetUserById(userID, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if user.Password == "" || !common.ValidatePasswordAndHash(request.Password, user.Password) {
+		common.ApiErrorMsg(c, "?????????")
+		return
+	}
+
+	result, err := model.ResetUserTokenQuotas(userID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	recordManageAudit(c, "token.quota_reset", map[string]interface{}{
+		"reset_count":    result.ResetCount,
+		"restored_quota": result.RestoredQuota,
+	})
+	common.ApiSuccess(c, result)
+}
+
+func ExportTokenUsage(c *gin.Context) {
+	startTime, err := strconv.ParseInt(c.Query("start_time"), 10, 64)
+	if err != nil || startTime < 0 {
+		common.ApiErrorMsg(c, "??????")
+		return
+	}
+	endTime, err := strconv.ParseInt(c.Query("end_time"), 10, 64)
+	if err != nil || endTime <= startTime {
+		common.ApiErrorMsg(c, "????????????")
+		return
+	}
+
+	rows, err := model.GetUserTokenUsageSummary(c.GetInt("id"), startTime, endTime)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	common.ApiSuccess(c, gin.H{
+		"start_time":          startTime,
+		"end_time":            endTime,
+		"log_consume_enabled": common.LogConsumeEnabled,
+		"rows":                rows,
+	})
+}

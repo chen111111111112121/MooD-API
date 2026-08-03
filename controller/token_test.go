@@ -538,3 +538,257 @@ func TestGetTokenKeyRequiresOwnershipAndReturnsFullKey(t *testing.T) {
 		t.Fatalf("unauthorized key response leaked raw token key: %s", unauthorizedRecorder.Body.String())
 	}
 }
+
+type tokenUsageExportResponse struct {
+	StartTime         int64                     `json:"start_time"`
+	EndTime           int64                     `json:"end_time"`
+	LogConsumeEnabled bool                      `json:"log_consume_enabled"`
+	Rows              []model.TokenUsageSummary `json:"rows"`
+}
+
+func seedTokenResetAdmin(t *testing.T, db *gorm.DB, userID int, password string) {
+	t.Helper()
+
+	hashedPassword, err := common.Password2Hash(password)
+	if err != nil {
+		t.Fatalf("failed to hash password: %v", err)
+	}
+	if err := db.Create(&model.User{
+		Id:       userID,
+		Username: fmt.Sprintf("admin-%d", userID),
+		Password: hashedPassword,
+		Role:     common.RoleAdminUser,
+		Status:   common.UserStatusEnabled,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed admin: %v", err)
+	}
+}
+
+func TestResetAllTokenQuotasRejectsWrongPassword(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	if err := db.AutoMigrate(&model.User{}, &model.Log{}); err != nil {
+		t.Fatalf("failed to migrate reset tables: %v", err)
+	}
+	seedTokenResetAdmin(t, db, 10, "correct-password")
+
+	token := seedToken(t, db, 10, "reset-target", "reset-target-key")
+	if err := db.Model(token).Updates(map[string]any{
+		"unlimited_quota": false,
+		"remain_quota":    40,
+		"used_quota":      60,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed token quota: %v", err)
+	}
+
+	ctx, recorder := newAuthenticatedContext(
+		t,
+		http.MethodPost,
+		"/api/token/quota/reset",
+		map[string]string{"password": "wrong-password"},
+		10,
+	)
+	ResetAllTokenQuotas(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	if response.Success {
+		t.Fatalf("expected wrong password to fail")
+	}
+
+	var actual model.Token
+	if err := db.First(&actual, token.Id).Error; err != nil {
+		t.Fatalf("failed to reload token: %v", err)
+	}
+	if actual.RemainQuota != 40 || actual.UsedQuota != 60 {
+		t.Fatalf(
+			"wrong password changed quota: remain=%d used=%d",
+			actual.RemainQuota,
+			actual.UsedQuota,
+		)
+	}
+}
+
+func TestResetAllTokenQuotasResetsCurrentAdminOnly(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	if err := db.AutoMigrate(&model.User{}, &model.Log{}); err != nil {
+		t.Fatalf("failed to migrate reset tables: %v", err)
+	}
+	seedTokenResetAdmin(t, db, 20, "admin-password")
+
+	target := seedToken(t, db, 20, "owned-key", "owned-reset-key")
+	if err := db.Model(target).Updates(map[string]any{
+		"unlimited_quota": false,
+		"remain_quota":    25,
+		"used_quota":      75,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed owned quota: %v", err)
+	}
+	other := seedToken(t, db, 21, "other-key", "other-reset-key")
+	if err := db.Model(other).Updates(map[string]any{
+		"unlimited_quota": false,
+		"remain_quota":    10,
+		"used_quota":      90,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed other quota: %v", err)
+	}
+
+	ctx, recorder := newAuthenticatedContext(
+		t,
+		http.MethodPost,
+		"/api/token/quota/reset",
+		map[string]string{"password": "admin-password"},
+		20,
+	)
+	ResetAllTokenQuotas(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	if !response.Success {
+		t.Fatalf("expected reset success, got message: %s", response.Message)
+	}
+	var result model.TokenQuotaResetResult
+	if err := common.Unmarshal(response.Data, &result); err != nil {
+		t.Fatalf("failed to decode reset result: %v", err)
+	}
+	if result.ResetCount != 1 || result.RestoredQuota != 75 {
+		t.Fatalf("unexpected reset result: %+v", result)
+	}
+
+	var auditLog model.Log
+	if err := db.Where("user_id = ? AND type = ?", 20, model.LogTypeManage).First(&auditLog).Error; err != nil {
+		t.Fatalf("expected quota reset management audit log: %v", err)
+	}
+	var auditOther struct {
+		Op struct {
+			Action string `json:"action"`
+			Params struct {
+				ResetCount    int `json:"reset_count"`
+				RestoredQuota int `json:"restored_quota"`
+			} `json:"params"`
+		} `json:"op"`
+	}
+	if err := common.Unmarshal([]byte(auditLog.Other), &auditOther); err != nil {
+		t.Fatalf("failed to decode quota reset audit metadata: %v", err)
+	}
+	if auditOther.Op.Action != "token.quota_reset" {
+		t.Fatalf("unexpected audit action: %q", auditOther.Op.Action)
+	}
+	if auditOther.Op.Params.ResetCount != result.ResetCount || auditOther.Op.Params.RestoredQuota != result.RestoredQuota {
+		t.Fatalf("unexpected audit params: %+v", auditOther.Op.Params)
+	}
+
+	var actualTarget model.Token
+	if err := db.First(&actualTarget, target.Id).Error; err != nil {
+		t.Fatalf("failed to reload target token: %v", err)
+	}
+	if actualTarget.RemainQuota != 100 || actualTarget.UsedQuota != 0 {
+		t.Fatalf(
+			"owned quota not reset: remain=%d used=%d",
+			actualTarget.RemainQuota,
+			actualTarget.UsedQuota,
+		)
+	}
+
+	var actualOther model.Token
+	if err := db.First(&actualOther, other.Id).Error; err != nil {
+		t.Fatalf("failed to reload other token: %v", err)
+	}
+	if actualOther.RemainQuota != 10 || actualOther.UsedQuota != 90 {
+		t.Fatalf(
+			"other user's quota changed: remain=%d used=%d",
+			actualOther.RemainQuota,
+			actualOther.UsedQuota,
+		)
+	}
+}
+
+func TestExportTokenUsageRejectsInvalidRange(t *testing.T) {
+	setupTokenControllerTestDB(t)
+
+	ctx, recorder := newAuthenticatedContext(
+		t,
+		http.MethodGet,
+		"/api/token/usage/export?start_time=200&end_time=100",
+		nil,
+		30,
+	)
+	ExportTokenUsage(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	if response.Success {
+		t.Fatalf("expected reversed time range to fail")
+	}
+}
+
+func TestExportTokenUsageReturnsCurrentAdminRows(t *testing.T) {
+	db := setupTokenControllerTestDB(t)
+	if err := db.AutoMigrate(&model.Log{}); err != nil {
+		t.Fatalf("failed to migrate logs table: %v", err)
+	}
+
+	target := seedToken(t, db, 30, "usage-key", "usage-export-key")
+	other := seedToken(t, db, 31, "other-key", "other-export-key")
+	logs := []model.Log{
+		{
+			UserId:           30,
+			CreatedAt:        100,
+			Type:             model.LogTypeConsume,
+			TokenId:          target.Id,
+			TokenName:        target.Name,
+			Quota:            40,
+			PromptTokens:     4,
+			CompletionTokens: 6,
+		},
+		{
+			UserId:    30,
+			CreatedAt: 150,
+			Type:      model.LogTypeRefund,
+			TokenId:   target.Id,
+			TokenName: target.Name,
+			Quota:     10,
+		},
+		{
+			UserId:    31,
+			CreatedAt: 120,
+			Type:      model.LogTypeConsume,
+			TokenId:   other.Id,
+			TokenName: other.Name,
+			Quota:     900,
+		},
+	}
+	if err := db.Create(&logs).Error; err != nil {
+		t.Fatalf("failed to seed usage logs: %v", err)
+	}
+
+	ctx, recorder := newAuthenticatedContext(
+		t,
+		http.MethodGet,
+		"/api/token/usage/export?start_time=100&end_time=200",
+		nil,
+		30,
+	)
+	ExportTokenUsage(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	if !response.Success {
+		t.Fatalf("expected export success, got message: %s", response.Message)
+	}
+	var data tokenUsageExportResponse
+	if err := common.Unmarshal(response.Data, &data); err != nil {
+		t.Fatalf("failed to decode export data: %v", err)
+	}
+	if data.StartTime != 100 || data.EndTime != 200 {
+		t.Fatalf("unexpected response range: %+v", data)
+	}
+	if len(data.Rows) != 1 {
+		t.Fatalf("expected one owned key row, got %d", len(data.Rows))
+	}
+	row := data.Rows[0]
+	if row.TokenID != target.Id || row.NetQuota != 30 || row.TotalTokens != 10 {
+		t.Fatalf("unexpected export row: %+v", row)
+	}
+	if row.MaskedKey != target.GetMaskedKey() {
+		t.Fatalf("expected masked key %q, got %q", target.GetMaskedKey(), row.MaskedKey)
+	}
+	if strings.Contains(recorder.Body.String(), target.Key) {
+		t.Fatalf("export response leaked raw key: %s", recorder.Body.String())
+	}
+}
