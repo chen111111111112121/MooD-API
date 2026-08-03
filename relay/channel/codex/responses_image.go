@@ -35,17 +35,24 @@ func CodexResponsesImageStreamHandler(c *gin.Context, info *relaycommon.RelayInf
 			return
 		}
 
+		var rawEvent codexResponsesImageRawEvent
+		if err := common.UnmarshalJsonStr(data, &rawEvent); err != nil {
+			logger.LogError(c, "failed to unmarshal raw Codex image stream response: "+err.Error())
+			sr.Error(err)
+			return
+		}
+
 		switch streamResponse.Type {
 		case "response.completed":
 			if streamResponse.Response != nil {
 				applyCodexResponsesUsage(c, info, usage, streamResponse.Response)
-				emitCodexResponsesImageMarkdown(c, streamResponse.Response.Output, renderedImages)
+				emitCodexResponsesImageMarkdown(c, streamResponse.Response.Output, rawEvent.responseOutputFormats(), renderedImages)
 			}
 			helper.ResponseChunkData(c, streamResponse, data)
 		case dto.ResponsesOutputTypeItemDone:
 			helper.ResponseChunkData(c, streamResponse, data)
 			if streamResponse.Item != nil {
-				emitCodexResponsesImageMarkdown(c, []dto.ResponsesOutput{*streamResponse.Item}, renderedImages)
+				emitCodexResponsesImageMarkdown(c, []dto.ResponsesOutput{*streamResponse.Item}, rawEvent.itemOutputFormats(), renderedImages)
 			}
 		case "response.output_text.delta":
 			responseTextBuilder.WriteString(streamResponse.Delta)
@@ -91,12 +98,47 @@ func applyCodexResponsesUsage(c *gin.Context, info *relaycommon.RelayInfo, usage
 	}
 }
 
-func emitCodexResponsesImageMarkdown(c *gin.Context, outputs []dto.ResponsesOutput, rendered map[string]struct{}) {
-	for _, output := range outputs {
+type codexResponsesImageRawEvent struct {
+	Item     *codexResponsesImageRawOutput   `json:"item,omitempty"`
+	Response *codexResponsesImageRawResponse `json:"response,omitempty"`
+}
+
+type codexResponsesImageRawResponse struct {
+	Output []codexResponsesImageRawOutput `json:"output,omitempty"`
+}
+
+type codexResponsesImageRawOutput struct {
+	OutputFormat string `json:"output_format,omitempty"`
+}
+
+func (event codexResponsesImageRawEvent) itemOutputFormats() []string {
+	if event.Item == nil {
+		return nil
+	}
+	return []string{event.Item.OutputFormat}
+}
+
+func (event codexResponsesImageRawEvent) responseOutputFormats() []string {
+	if event.Response == nil {
+		return nil
+	}
+	formats := make([]string, len(event.Response.Output))
+	for i, output := range event.Response.Output {
+		formats[i] = output.OutputFormat
+	}
+	return formats
+}
+
+func emitCodexResponsesImageMarkdown(c *gin.Context, outputs []dto.ResponsesOutput, outputFormats []string, rendered map[string]struct{}) {
+	for i, output := range outputs {
 		if output.Type != dto.ResponsesOutputTypeImageGenerationCall || strings.TrimSpace(output.Result) == "" {
 			continue
 		}
-		_, dataURL, err := normalizeCodexImagePayload(output.Result, codexResponsesImageOutputFormat(output))
+		outputFormat := ""
+		if i < len(outputFormats) {
+			outputFormat = outputFormats[i]
+		}
+		_, dataURL, err := normalizeCodexImagePayload(output.Result, outputFormat)
 		if err != nil {
 			logger.LogError(c, "failed to normalize Codex image result: "+err.Error())
 			continue
@@ -116,12 +158,6 @@ func emitCodexResponsesImageMarkdown(c *gin.Context, outputs []dto.ResponsesOutp
 		}
 		helper.ResponseChunkData(c, markdownEvent, string(data))
 	}
-}
-
-// RelayKit's ResponsesOutput intentionally has no Codex-only output_format.
-// Treat a payload without a data URL as PNG, which is Codex's documented default.
-func codexResponsesImageOutputFormat(_ dto.ResponsesOutput) string {
-	return "png"
 }
 
 func hasCodexImageGenerationCall(response *dto.OpenAIResponsesResponse) bool {

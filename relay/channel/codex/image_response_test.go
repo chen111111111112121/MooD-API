@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/constant"
+
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -927,4 +929,56 @@ func (r *oneByteTrackingReadCloser) Read(p []byte) (int, error) {
 func (r *oneByteTrackingReadCloser) Close() error {
 	r.closed = true
 	return nil
+}
+
+func TestCodexImageHandlerEmitsResponsesMarkdownDeltasWithOutputFormats(t *testing.T) {
+	oldStreamingTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "http://example.test/v1/responses", nil)
+
+	const (
+		pngPayload  = "UG5n"
+		jpegPayload = "SlBFRw=="
+		webpPayload = "V0VCUA=="
+		avifPayload = "QVZJRg=="
+		gifDataURL  = "data:image/gif;base64,R0lG"
+	)
+	sse := "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"png\",\"type\":\"image_generation_call\",\"result\":\"" + pngPayload + "\",\"output_format\":\"png\"}}\n\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"output\":[" +
+		"{\"id\":\"png\",\"type\":\"image_generation_call\",\"result\":\"" + pngPayload + "\",\"output_format\":\"png\"}," +
+		"{\"id\":\"jpeg\",\"type\":\"image_generation_call\",\"result\":\"" + jpegPayload + "\",\"output_format\":\"jpeg\"}," +
+		"{\"id\":\"webp\",\"type\":\"image_generation_call\",\"result\":\"" + webpPayload + "\",\"output_format\":\"webp\"}," +
+		"{\"id\":\"avif\",\"type\":\"image_generation_call\",\"result\":\"" + avifPayload + "\",\"output_format\":\"image/avif\"}," +
+		"{\"id\":\"data-url\",\"type\":\"image_generation_call\",\"result\":\"" + gifDataURL + "\",\"output_format\":\"jpeg\"}" +
+		"]}}\n\n"
+	body := &oneByteTrackingReadCloser{data: sse}
+	resp := codexImageHTTPResponse("text/event-stream", "")
+	resp.Body = body
+
+	_, apiErr := CodexResponsesImageStreamHandler(c, &relaycommon.RelayInfo{}, resp)
+	if apiErr != nil {
+		t.Fatalf("CodexResponsesImageStreamHandler returned error: %+v", apiErr)
+	}
+	if !body.closed {
+		t.Fatal("CodexResponsesImageStreamHandler did not close the HTTP response body")
+	}
+
+	stream := recorder.Body.String()
+	assertMarkdownImageCount(t, stream, "data:image/png;base64,"+pngPayload, 1)
+	assertMarkdownImageCount(t, stream, "data:image/jpeg;base64,"+jpegPayload, 1)
+	assertMarkdownImageCount(t, stream, "data:image/webp;base64,"+webpPayload, 1)
+	assertMarkdownImageCount(t, stream, "data:image/avif;base64,"+avifPayload, 1)
+	assertMarkdownImageCount(t, stream, gifDataURL, 1)
+}
+
+func assertMarkdownImageCount(t *testing.T, stream, dataURL string, want int) {
+	t.Helper()
+	image := "![generated image](" + dataURL + ")"
+	if got := strings.Count(stream, image); got != want {
+		t.Fatalf("markdown image %q count = %d, want %d; stream: %q", image, got, want, stream)
+	}
 }
