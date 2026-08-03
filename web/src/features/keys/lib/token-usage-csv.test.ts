@@ -113,4 +113,29 @@ describe('buildTokenUsageCsv', () => {
 
     assert.match(csv, /"'=HYPERLINK\(""https:\/\/example\.com""\)"/)
   })
+
+  test('neutralizes formulas preceded by whitespace including newlines', () => {
+    const csv = buildTokenUsageCsv(
+      [
+        {
+          token_id: 10,
+          token_name: '\n=1+1',
+          masked_key: '\t=1+1',
+          deleted: false,
+          consumed_quota: 0,
+          refunded_quota: 0,
+          net_quota: 0,
+          request_count: 0,
+          prompt_tokens: 0,
+          completion_tokens: 0,
+          total_tokens: 0,
+        },
+      ],
+      headers,
+      String
+    )
+
+    assert.match(csv, /"'\n=1\+1"/)
+    assert.match(csv, /,'\t=1\+1,/)
+  })
 })

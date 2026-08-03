@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 
 import type { TFunction } from 'i18next'
@@ -88,29 +89,24 @@ test('usage export form accepts an inclusive same-day range', () => {
   assert.ok(range.endTime > range.startTime)
 })
 
-test('usage export range advances the end date with local calendar semantics across DST', () => {
-  const originalTimeZone = process.env.TZ
-  process.env.TZ = 'America/New_York'
+function getNewYorkSameDaySpan(date: string): number {
+  const moduleUrl = new URL('./api-key-tools-form.ts', import.meta.url).href
+  const script = `
+    const { getTokenUsageTimeRange } = await import(${JSON.stringify(moduleUrl)})
+    const range = getTokenUsageTimeRange({ startDate: ${JSON.stringify(date)}, endDate: ${JSON.stringify(date)} })
+    console.log(range.endTime - range.startTime)
+  `
+  const result = spawnSync(process.execPath, ['--eval', script], {
+    encoding: 'utf8',
+    env: { ...process.env, TZ: 'America/New_York' },
+    windowsHide: true,
+  })
 
-  try {
-    const range = getTokenUsageTimeRange({
-      startDate: '2026-03-08',
-      endDate: '2026-03-08',
-    })
-    const start = new Date(2026, 2, 8)
-    const end = new Date(start)
-    end.setDate(end.getDate() + 1)
+  assert.equal(result.status, 0, result.stderr)
+  return Number.parseInt(result.stdout, 10)
+}
 
-    assert.equal(range.startTime, Math.floor(start.getTime() / 1000))
-    assert.equal(range.endTime, Math.floor(end.getTime() / 1000))
-    assert.ok(range.endTime > range.startTime)
-
-    if (
-      Intl.DateTimeFormat().resolvedOptions().timeZone === 'America/New_York'
-    ) {
-      assert.equal(range.endTime - range.startTime, 23 * 60 * 60)
-    }
-  } finally {
-    process.env.TZ = originalTimeZone
-  }
+test('usage export range uses New York calendar days across DST', () => {
+  assert.equal(getNewYorkSameDaySpan('2026-03-08'), 23 * 60 * 60)
+  assert.equal(getNewYorkSameDaySpan('2026-11-01'), 25 * 60 * 60)
 })

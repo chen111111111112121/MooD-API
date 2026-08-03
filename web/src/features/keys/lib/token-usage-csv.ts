@@ -47,7 +47,7 @@ const defaultStatuses: TokenUsageCsvStatuses = {
 
 function escapeCsvValue(value: string | number): string {
   let text = String(value)
-  if (typeof value === 'string' && /^[\t\r ]*[=+\-@]/.test(text)) {
+  if (typeof value === 'string' && /^[\t\r\n ]*[=+\-@]/.test(text)) {
     text = `'${text}`
   }
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text
