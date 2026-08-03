@@ -365,7 +365,7 @@ type resetAllTokenQuotasRequest struct {
 func ResetAllTokenQuotas(c *gin.Context) {
 	var request resetAllTokenQuotasRequest
 	if err := c.ShouldBindJSON(&request); err != nil || request.Password == "" {
-		common.ApiErrorMsg(c, "?????????")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 
@@ -376,7 +376,7 @@ func ResetAllTokenQuotas(c *gin.Context) {
 		return
 	}
 	if user.Password == "" || !common.ValidatePasswordAndHash(request.Password, user.Password) {
-		common.ApiErrorMsg(c, "?????????")
+		common.ApiErrorI18n(c, i18n.MsgUserOriginalPasswordError)
 		return
 	}
 
@@ -396,12 +396,12 @@ func ResetAllTokenQuotas(c *gin.Context) {
 func ExportTokenUsage(c *gin.Context) {
 	startTime, err := strconv.ParseInt(c.Query("start_time"), 10, 64)
 	if err != nil || startTime < 0 {
-		common.ApiErrorMsg(c, "??????")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 	endTime, err := strconv.ParseInt(c.Query("end_time"), 10, 64)
 	if err != nil || endTime <= startTime {
-		common.ApiErrorMsg(c, "????????????")
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
 	}
 

@@ -215,6 +215,13 @@ func decodeAPIResponse(t *testing.T, recorder *httptest.ResponseRecorder) tokenA
 	return response
 }
 
+func requirePublishedErrorMessage(t *testing.T, response tokenAPIResponse) {
+	t.Helper()
+	if response.Message == "" || strings.Contains(response.Message, "?") {
+		t.Fatalf("expected a published localized error message, got %q", response.Message)
+	}
+}
+
 func getSQLiteColumnType(t *testing.T, db *gorm.DB, tableName string, columnName string) string {
 	t.Helper()
 
@@ -593,6 +600,7 @@ func TestResetAllTokenQuotasRejectsWrongPassword(t *testing.T) {
 	if response.Success {
 		t.Fatalf("expected wrong password to fail")
 	}
+	requirePublishedErrorMessage(t, response)
 
 	var actual model.Token
 	if err := db.First(&actual, token.Id).Error; err != nil {
@@ -605,6 +613,23 @@ func TestResetAllTokenQuotasRejectsWrongPassword(t *testing.T) {
 			actual.UsedQuota,
 		)
 	}
+}
+
+func TestResetAllTokenQuotasRejectsMissingPassword(t *testing.T) {
+	ctx, recorder := newAuthenticatedContext(
+		t,
+		http.MethodPost,
+		"/api/token/quota/reset",
+		map[string]string{"password": ""},
+		10,
+	)
+	ResetAllTokenQuotas(ctx)
+
+	response := decodeAPIResponse(t, recorder)
+	if response.Success {
+		t.Fatalf("expected missing password to fail")
+	}
+	requirePublishedErrorMessage(t, response)
 }
 
 func TestResetAllTokenQuotasResetsCurrentAdminOnly(t *testing.T) {
@@ -701,20 +726,26 @@ func TestResetAllTokenQuotasResetsCurrentAdminOnly(t *testing.T) {
 }
 
 func TestExportTokenUsageRejectsInvalidRange(t *testing.T) {
-	setupTokenControllerTestDB(t)
+	tests := []struct {
+		name   string
+		target string
+	}{
+		{name: "negative start time", target: "/api/token/usage/export?start_time=-1&end_time=100"},
+		{name: "equal range endpoints", target: "/api/token/usage/export?start_time=100&end_time=100"},
+		{name: "reversed range", target: "/api/token/usage/export?start_time=200&end_time=100"},
+	}
 
-	ctx, recorder := newAuthenticatedContext(
-		t,
-		http.MethodGet,
-		"/api/token/usage/export?start_time=200&end_time=100",
-		nil,
-		30,
-	)
-	ExportTokenUsage(ctx)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, recorder := newAuthenticatedContext(t, http.MethodGet, test.target, nil, 30)
+			ExportTokenUsage(ctx)
 
-	response := decodeAPIResponse(t, recorder)
-	if response.Success {
-		t.Fatalf("expected reversed time range to fail")
+			response := decodeAPIResponse(t, recorder)
+			if response.Success {
+				t.Fatalf("expected invalid time range to fail")
+			}
+			requirePublishedErrorMessage(t, response)
+		})
 	}
 }
 
