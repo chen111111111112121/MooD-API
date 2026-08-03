@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useEffect, useRef } from 'react'
 import { Controller, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -30,7 +31,12 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
+import {
+  Field,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+} from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import dayjs from '@/lib/dayjs'
@@ -78,6 +84,17 @@ export function ExportUsageDialog({
     },
   })
   const isSubmitting = form.formState.isSubmitting
+  const previousOpen = useRef(open)
+
+  useEffect(() => {
+    if (open && !previousOpen.current && !isSubmitting) {
+      form.reset({
+        startDate: dayjs().startOf('month').format('YYYY-MM-DD'),
+        endDate: dayjs().format('YYYY-MM-DD'),
+      })
+    }
+    previousOpen.current = open
+  }, [form, isSubmitting, open])
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (isSubmitting) return
@@ -109,10 +126,15 @@ export function ExportUsageDialog({
         completionTokens: t('Completion Tokens'),
         totalTokens: t('Total Tokens'),
       }
-      const csv = buildTokenUsageCsv(result.data.rows, headers, formatLogQuota, {
-        active: t('Active'),
-        deleted: t('Deleted'),
-      })
+      const csv = buildTokenUsageCsv(
+        result.data.rows,
+        headers,
+        formatLogQuota,
+        {
+          active: t('Active'),
+          deleted: t('Deleted'),
+        }
+      )
       downloadCsv(
         csv,
         `api-key-usage-${values.startDate}-to-${values.endDate}.csv`
@@ -120,7 +142,9 @@ export function ExportUsageDialog({
 
       if (!result.data.log_consume_enabled) {
         toast.warning(
-          t('Usage logging is disabled, so the exported history may be incomplete.')
+          t(
+            'Usage logging is disabled, so the exported history may be incomplete.'
+          )
         )
       }
       toast.success(
