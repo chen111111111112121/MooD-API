@@ -935,7 +935,9 @@ func TestCodexImageHandlerEmitsResponsesMarkdownDeltasWithOutputFormats(t *testi
 	oldStreamingTimeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 1
 	t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	oldGinMode := gin.Mode()
 	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(oldGinMode) })
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "http://example.test/v1/responses", nil)
