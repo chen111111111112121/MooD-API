@@ -22,6 +22,8 @@ const (
 
 var batchUpdateStores []map[int]int
 var batchUpdateLocks []sync.Mutex
+var tokenQuotaMutationGuard sync.RWMutex
+var tokenQuotaCacheUpdates sync.WaitGroup
 
 func init() {
 	for i := 0; i < BatchUpdateTypeCount; i++ {
@@ -50,6 +52,9 @@ func addNewRecord(type_ int, id int, value int) {
 }
 
 func batchUpdate() {
+	tokenQuotaMutationGuard.RLock()
+	defer tokenQuotaMutationGuard.RUnlock()
+
 	// check if there's any data to update
 	hasData := false
 	for i := 0; i < BatchUpdateTypeCount; i++ {
