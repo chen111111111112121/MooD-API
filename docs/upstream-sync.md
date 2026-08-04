@@ -227,3 +227,31 @@ an exact `git revert <commit>` when appropriate; do not reset or rewrite upstrea
 history to remove an overlay. Before traffic is switched, a failed candidate can be
 deleted by removing its candidate branch and isolated candidate resources, which does
 not affect the old production deployment.
+
+## Remote backup status on 2026-08-04
+
+The user repository (`origin`) is
+`https://github.com/chen111111111112121/MooD-API.git`. The following references
+were pushed safely in this order and initially verified remotely:
+
+1. legacy branch `mood/legacy-20260731` at
+   `74185a4d75960eb26c94921b670b0b80cbdc39a0`;
+2. annotated tag `mood-legacy-20260731`, whose tag object is
+   `f17a8d74df7b1f9cbff5e82ce9e6bd03163b5035` and whose local peeled target is the
+   same legacy commit;
+3. candidate branch `codex/upstream-sync-20260731` at
+   `42a60fffef6be16fa8a782b10320388d2e1c14a9`, configured to track its `origin`
+   branch.
+
+This operation did not force-push, push `master`, change a default branch, push to
+`upstream`, create a pull request, or perform Docker, candidate, production, or
+traffic-switch actions. A later optional read-only remote query encountered an
+`schannel` TLS handshake failure after the successful pushes and initial remote
+verification. That later query does not by itself invalidate the completed pushes;
+local tracking references, reflogs, and the locally peeled tag target corroborate the
+recorded backup state, subject to normal future remote verification.
+
+The cloud backup is present, but the candidate has not been deployed and remains not
+deploy-ready: the documented quality gates (including inherited import/frontend debt,
+local race-verification limitation, and authorized candidate runtime smoke tests) are
+still unresolved.
