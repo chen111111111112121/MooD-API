@@ -158,3 +158,70 @@ integrity commands were re-run in this worktree:
 
 Together these commands establish that the worktree was clean and that `HEAD` had no
 whitespace errors at the end of the Task13 quality-gate verification.
+
+## Post-gate overlay formatting follow-up on 2026-08-04
+
+Commit `629bc9c12dcfc87ed71843f301a66107c8c0ff95`
+(`style(keys): format quota tool dialogs`) removed the remaining migration-overlay
+formatter finding with a formatting-only change to the `Field` import in
+`web/src/features/keys/components/dialogs/reset-quota-dialog.tsx`. The other two
+previously identified overlay files,
+`web/src/features/keys/components/api-keys-dialogs.tsx` and
+`web/src/features/keys/components/api-keys-primary-buttons.tsx`, were checked with
+the project formatter and already matched the formatter output, so they produced no
+new diff. All three overlay target files are now absent from `bun run format:check`
+failure output.
+
+Using the existing frontend dependencies, the protected-copyright-header-safe format
+check for those three files passed. `bun run typecheck` passed, and
+`bun test src/features/keys/components/dialogs/export-usage-dialog.test.tsx` passed
+with 1 pass / 0 fail. The complete `bun run format:check` gate still fails only for
+these inherited baseline files:
+
+- `scripts/add-copyright.mjs`
+- `scripts/format-with-protected-headers.mjs`
+- `src/features/channels/components/drawers/channel-mutate-drawer.tsx`
+- `src/features/channels/lib/channel-form.ts`
+
+This follow-up removes the outstanding overlay formatting issue, but it does not
+clear the global lint and copyright failures, the 38 inherited root `dto`/`types`
+imports, the unavailable local race verification, or the lack of an authorized,
+running isolated candidate environment and runtime smoke tests. It does **not** make
+this migration deploy-ready.
+
+## Future upstream sync workflow
+
+Use this workflow for normal upstream updates after this migration is merged. It
+assumes the verified production/default branch and `upstream/main` share the migration
+ancestor; it is not an instruction to modify a running deployment.
+
+1. Start from the current verified production/default branch and create a named sync
+   branch such as `codex/upstream-sync-YYYYMMDD`. Do not develop directly on
+   `master` or the default branch.
+2. Run `git fetch upstream --tags --prune`, then review
+   `master..upstream/main` with both log and diff-stat views. Inspect overlay-sensitive
+   areas before merging: RelayKit/Codex behavior, token model/controller/router,
+   keys UI, and MooD theme and isolated Windows deployment files.
+3. Merge with `git merge --no-ff upstream/main`. After this migration there should be
+   a common ancestor; do not use `--allow-unrelated-histories` and do not resolve a
+   broad conflict set with global `--ours` or `--theirs` choices.
+4. Resolve conflicts in this order: preserve upstream architecture, shared DTOs,
+   router conventions, and build behavior first; then restore only the minimal MooD
+   brand/theme and isolated Windows Compose overlay; then restore the token API
+   contract and tests; finally adapt Codex image behavior and tests to the current
+   RelayKit implementation.
+5. Run the full quality gate: root and RelayKit Go validation; web i18n, typecheck,
+   tests, lint, formatting, and build; and static Compose configuration validation.
+   Run isolated-candidate smoke tests only when separately authorized. Do not merge
+   unresolved validation failures into the default branch.
+6. Record the old and new upstream SHAs, conflicts and resolutions, validation
+   results, and rollback refs. Push only the sync branch first; merge it after required
+   CI is green and the normal review/approval process is complete.
+
+### Rollback rules
+
+Keep the legacy preservation branch and tag. Revert an individual overlay change with
+an exact `git revert <commit>` when appropriate; do not reset or rewrite upstream
+history to remove an overlay. Before traffic is switched, a failed candidate can be
+deleted by removing its candidate branch and isolated candidate resources, which does
+not affect the old production deployment.
