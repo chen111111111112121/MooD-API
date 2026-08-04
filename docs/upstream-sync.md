@@ -66,3 +66,81 @@ No MooD overlay changes are permitted in this migration phase for the following 
 - `Dockerfile`, `Dockerfile.dev`, `makefile`
 - `go.mod`, `go.sum`, `relaykit/go.mod`, `relaykit/go.sum`
 - `web/package.json`, `web/bun.lock`
+## Full migration quality-gate verification on 2026-08-04
+
+- Tested commit: `254cc9b261e4ad97d5219504873f4a74fb76e893`
+  (`codex/upstream-sync-20260731`).
+- Actual upstream migration base: `9724ef1b248a436ea47270bb5b394a0fdb013a6c`.
+  `upstream/main` resolved to that same commit; no network fetch was performed.
+
+### Static migration guards
+
+- No `web/default` or `web/classic` references were found when scanning the tree with
+  documentation plan/spec paths excluded.
+- The strict root-import guard is **not clean**: 38 Go import lines reference
+  `github.com/QuantumNous/new-api/dto` or `github.com/QuantumNous/new-api/types`.
+  All 38 are already present at the actual migration base, and the overlay adds zero,
+  but their continued presence must not be reported as a passing forbidden-import gate.
+- Relative to the actual migration base, none of the protected files changed:
+  `Dockerfile`, `Dockerfile.dev`, `makefile`, `go.mod`, `go.sum`, `relaykit/go.mod`,
+  `relaykit/go.sum`, `web/package.json`, `web/bun.lock`, or any root `dto/` file.
+
+### Backend and RelayKit
+
+Verification used `GOWORK=off`, worktree-local ignored `.gocache`, and
+`GOFLAGS=-buildvcs=false` on Windows. All non-race Go gates passed:
+
+- Root `go vet ./...` (25.1s), `go build ./...` (20.2s), and
+  `go test ./... -count=1` (48.5s): passed.
+- In `relaykit`, `go vet ./...` (12.8s), `go build ./...` (0.5s), and
+  `go test ./... -count=1` (4.6s): passed.
+
+`go test -race ./... -count=1` was attempted but did **not** execute tests: the
+Windows toolchain reports `CGO_ENABLED=0` and exits 2 with
+`go: -race requires cgo; enable cgo by setting CGO_ENABLED=1`. This is a local
+race-compiler/environment limitation, not a passing race result or a source-level
+race verification.
+
+### Frontend (existing dependencies only)
+
+Used the pre-existing `web/node_modules` and Bun `1.3.14` at
+`C:\tmp\npm-cache\_npx\5c4f1b4a21be27f7\node_modules\bun\bin\bun.exe`.
+No install command was run, and `web/package.json` / `web/bun.lock` had no diff.
+`web/dist/index.html` remained untracked and ignored.
+
+- `bun run i18n:sync`: passed; locale JSON files had no diff.
+- `bun run typecheck`: passed.
+- `bun test`: passed, 134 pass / 0 fail across 28 files.
+- `bun run build`: passed.
+- `bun run lint`: failed with 373 errors and 81 warnings across 192 files. None of
+  the emitted violation files is modified by this overlay relative to the actual
+  migration base, so this is inherited upstream baseline debt in this candidate,
+  not a passing lint gate.
+- `bun run format:check`: failed. Four failures are inherited from the actual base:
+  `scripts/add-copyright.mjs`, `scripts/format-with-protected-headers.mjs`,
+  `src/features/channels/components/drawers/channel-mutate-drawer.tsx`, and
+  `src/features/channels/lib/channel-form.ts`. Three failures are in overlay-changed
+  files and remain unresolved: `src/features/keys/components/api-keys-dialogs.tsx`,
+  `src/features/keys/components/api-keys-primary-buttons.tsx`, and
+  `src/features/keys/components/dialogs/reset-quota-dialog.tsx`.
+- `bun run copyright:check`: failed only for two files inherited unchanged from the
+  actual base: `src/features/auth/lib/oauth-callback-mode.ts` and
+  `src/features/channels/lib/channel-field-update.ts`.
+
+### Docker static configuration only
+
+No Docker service/build/pull/up/down/restart command was run. A first static
+`docker compose -f compose.windows.yml --env-file <temporary candidate env> config`
+attempt showed that Compose also requires its `env_file: .env.windows`. Repeating
+that same static `config` command with a temporary candidate `.env.windows` succeeded
+and the temporary file was deleted afterwards. Docker CLI still warned that it could
+not read `C:\Users\25081\.docker\config.json` due to access denial. No Docker engine
+or running `mood-api` state was accessed.
+
+### Runtime verification status
+
+HTTP smoke tests, live Token API checks, and live Codex endpoint smoke tests were
+**not executed**. This task does not start a candidate or production deployment; each
+requires separate deployment authorization. The unresolved strict import guard,
+frontend lint/format/copyright failures, and unavailable race execution mean this
+record does **not** claim the migration is deploy-ready.
