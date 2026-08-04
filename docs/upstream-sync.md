@@ -144,3 +144,17 @@ HTTP smoke tests, live Token API checks, and live Codex endpoint smoke tests wer
 requires separate deployment authorization. The unresolved strict import guard,
 frontend lint/format/copyright failures, and unavailable race execution mean this
 record does **not** claim the migration is deploy-ready.
+
+### Final repository integrity check
+
+Immediately before this docs-only addendum, at
+`6be7fa42594cedbcc106f4c83dcf9d6f6a0fc90a`, the final read-only repository
+integrity commands were re-run in this worktree:
+
+- `git status --short --branch` printed only
+  `## codex/upstream-sync-20260731`, with no changed-path entries.
+- `git status --porcelain` produced no output.
+- `git diff --check HEAD` completed with exit code `0`.
+
+Together these commands establish that the worktree was clean and that `HEAD` had no
+whitespace errors at the end of the Task13 quality-gate verification.
