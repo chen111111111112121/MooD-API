@@ -195,13 +195,15 @@ Use this workflow for normal upstream updates after this migration is merged. It
 assumes the verified production/default branch and `upstream/main` share the migration
 ancestor; it is not an instruction to modify a running deployment.
 
-1. Start from the current verified production/default branch and create a named sync
-   branch such as `codex/upstream-sync-YYYYMMDD`. Do not develop directly on
-   `master` or the default branch.
+1. Start from the current verified production/default branch. Before creating the
+   sync branch, record `<verified-base>` as that branch's verified commit SHA, then
+   create a named branch such as `codex/upstream-sync-YYYYMMDD`. Do not develop
+   directly on `master` or the default branch.
 2. Run `git fetch upstream --tags --prune`, then review
-   `master..upstream/main` with both log and diff-stat views. Inspect overlay-sensitive
-   areas before merging: RelayKit/Codex behavior, token model/controller/router,
-   keys UI, and MooD theme and isolated Windows deployment files.
+   `<verified-base>..upstream/main` with `git log`, `git diff --stat`, and any
+   necessary `git diff` views. Inspect overlay-sensitive areas before merging:
+   RelayKit/Codex behavior, token model/controller/router, keys UI, and MooD theme
+   and isolated Windows deployment files.
 3. Merge with `git merge --no-ff upstream/main`. After this migration there should be
    a common ancestor; do not use `--allow-unrelated-histories` and do not resolve a
    broad conflict set with global `--ours` or `--theirs` choices.
